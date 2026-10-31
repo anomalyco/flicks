@@ -3,7 +3,7 @@
 
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 
-use flicks_metadata::{Match, Media, Parsed};
+use flicks_metadata::{Details, Episode, Match, Media, Parsed};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::Error;
@@ -81,6 +81,22 @@ pub fn migrate(conn: &Connection) -> Result<(), Error> {
         )?;
         tx.commit()?;
     }
+    let has_logo: bool =
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('library_files') WHERE name='logo')", [], |r| {
+            r.get(0)
+        })?;
+    if !has_logo {
+        // Matched files are looked up once more for the new facts and the larger backdrops.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE library_files ADD COLUMN overview TEXT;
+            ALTER TABLE library_files ADD COLUMN logo TEXT;
+            ALTER TABLE library_files ADD COLUMN episode_title TEXT;
+            ALTER TABLE library_files ADD COLUMN episode_overview TEXT;
+            UPDATE library_files SET matched=0 WHERE tmdb_id IS NOT NULL;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -143,12 +159,19 @@ pub struct Item {
     pub backdrop: Option<String>,
     /// This episode/movie's image: TMDB episode still (or movie backdrop), else a generated frame.
     pub still: Option<String>,
+    /// The movie's or series' synopsis.
+    pub overview: Option<String>,
+    /// The title logo's TMDB image path (`.png`).
+    pub logo: Option<String>,
+    /// An episode's own name and synopsis.
+    pub episode_title: Option<String>,
+    pub episode_overview: Option<String>,
     pub added_at: i64,
 }
 
 const ITEM: &str = "id, path, root, size, oshash, container, duration_ms, video_codec, width, height, hdr, \
     COALESCE(tmdb_title, title), COALESCE(tmdb_year, year), season, episode, episode_end, edition, \
-    tmdb_id, tmdb_media, poster, backdrop, added_at, still";
+    tmdb_id, tmdb_media, poster, backdrop, added_at, still, overview, logo, episode_title, episode_overview";
 
 fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let n = |i: usize| r.get::<_, Option<i64>>(i);
@@ -176,6 +199,10 @@ fn item_row(r: &Row) -> rusqlite::Result<Item> {
         backdrop: r.get(20)?,
         added_at: r.get(21)?,
         still: r.get(22)?,
+        overview: r.get(23)?,
+        logo: r.get(24)?,
+        episode_title: r.get(25)?,
+        episode_overview: r.get(26)?,
     })
 }
 
@@ -399,11 +426,20 @@ pub(crate) fn pending(conn: &Connection, root: &Path) -> Result<Vec<(i64, Parsed
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Records the outcome of a lookup: `None` means TMDB has nothing by that name.
-pub(crate) fn set_match(conn: &Connection, id: i64, m: Option<&Match>, still: Option<&str>) -> Result<(), Error> {
+/// Records the outcome of a lookup: `None` means TMDB has nothing by that name. `still` is this
+/// file's own TMDB image; without one a local still is kept.
+pub(crate) fn set_match(
+    conn: &Connection,
+    id: i64,
+    m: Option<&Match>,
+    details: &Details,
+    episode: &Episode,
+    still: Option<&str>,
+) -> Result<(), Error> {
     conn.execute(
         "UPDATE library_files SET matched = 1, tmdb_id = ?2, tmdb_media = ?3, tmdb_title = ?4, tmdb_year = ?5,
-             poster = ?6, backdrop = ?7, still = COALESCE(?8, still) WHERE id = ?1",
+             poster = ?6, backdrop = ?7, still = COALESCE(?8, still), overview = ?9, logo = ?10,
+             episode_title = ?11, episode_overview = ?12 WHERE id = ?1",
         params![
             id,
             m.map(|m| int(m.id)),
@@ -413,6 +449,10 @@ pub(crate) fn set_match(conn: &Connection, id: i64, m: Option<&Match>, still: Op
             m.and_then(|m| m.poster.as_deref()),
             m.and_then(|m| m.backdrop.as_deref()),
             still,
+            details.overview,
+            details.logo,
+            episode.title,
+            episode.overview,
         ],
     )?;
     Ok(())

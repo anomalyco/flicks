@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use flicks_metadata::{ArtworkKind, Match, Tmdb, cache_artwork, normalize, parse};
+use flicks_metadata::{ArtworkKind, Details, Episode, Match, Tmdb, cache_artwork, normalize, parse};
 use rusqlite::Connection;
 
 use crate::catalog::{self, NewFile};
@@ -189,48 +189,57 @@ impl Scanner {
         for root in roots {
             pending.extend(catalog::pending(conn, root)?);
         }
-        let mut found: HashMap<(String, Option<u16>, bool), Option<Match>> = HashMap::new();
+        let mut found: HashMap<(String, Option<u16>, bool), Option<(Match, Details)>> = HashMap::new();
         let mut done = Vec::new();
         for (id, parsed) in pending {
             let key = (normalize(&parsed.title), parsed.year, parsed.is_episode());
             if !found.contains_key(&key) {
                 let Ok(m) = tmdb.find(&parsed) else { break };
-                if let Some(m) = &m {
-                    self.cache_art(tmdb, m);
-                }
+                let m = m.map(|m| {
+                    // Best effort: without details the file still matches, with no synopsis or logo.
+                    let details = tmdb.details(&m).unwrap_or_default();
+                    self.cache_art(tmdb, &m, &details);
+                    (m, details)
+                });
                 found.insert(key.clone(), m);
             }
-            let m = found.get(&key).cloned().flatten();
-            let still = match (&m, parsed.season, parsed.episode) {
+            let (m, details) = found.get(&key).cloned().flatten().unzip();
+            let details = details.unwrap_or_default();
+            let (episode, still) = match (&m, parsed.season, parsed.episode) {
                 (Some(m), Some(season), Some(episode)) => {
-                    let Ok(still) = tmdb.episode_still(m.id, season, episode) else { break };
-                    still
+                    let Ok(episode) = tmdb.episode(m.id, season, episode) else { break };
+                    let still = episode.still.clone();
+                    (episode, still)
                 }
-                (Some(m), _, _) => m.backdrop.clone(),
-                _ => None,
+                (Some(m), _, _) => (Episode::default(), m.backdrop.clone()),
+                _ => (Episode::default(), None),
             };
             if let Some(path) = &still
                 && cache_artwork(tmdb, &self.artwork_dir, ArtworkKind::Backdrop, path).is_err()
             {
                 break;
             }
-            done.push((id, m, still));
+            done.push((id, m, details, episode, still));
         }
         let tx = conn.transaction()?;
-        for (id, m, still) in &done {
-            catalog::set_match(&tx, *id, m.as_ref(), still.as_deref())?;
+        for (id, m, details, episode, still) in &done {
+            catalog::set_match(&tx, *id, m.as_ref(), details, episode, still.as_deref())?;
         }
         tx.commit()?;
         Ok(())
     }
 
     /// Best effort: unavailable artwork does not prevent cataloging a match.
-    fn cache_art(&self, tmdb: &Tmdb, m: &Match) {
-        if let Some(p) = &m.poster {
-            let _ = cache_artwork(tmdb, &self.artwork_dir, ArtworkKind::Poster, p);
-        }
-        if let Some(p) = &m.backdrop {
-            let _ = cache_artwork(tmdb, &self.artwork_dir, ArtworkKind::Backdrop, p);
+    fn cache_art(&self, tmdb: &Tmdb, m: &Match, details: &Details) {
+        for (kind, path) in [
+            (ArtworkKind::Poster, &m.poster),
+            (ArtworkKind::Backdrop, &m.backdrop),
+            (ArtworkKind::LargeBackdrop, &m.backdrop),
+            (ArtworkKind::Logo, &details.logo),
+        ] {
+            if let Some(p) = path {
+                let _ = cache_artwork(tmdb, &self.artwork_dir, kind, p);
+            }
         }
     }
 }

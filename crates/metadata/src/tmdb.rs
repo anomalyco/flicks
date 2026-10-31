@@ -27,6 +27,21 @@ pub struct Match {
     pub backdrop: Option<String>,
 }
 
+/// What [`Tmdb::details`] adds to a match. `logo` is a TMDB `.png` image path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Details {
+    pub overview: Option<String>,
+    pub logo: Option<String>,
+}
+
+/// What [`Tmdb::episode`] knows about one episode. `still` is a TMDB image path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Episode {
+    pub still: Option<String>,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+}
+
 type Fetch = Box<dyn Fn(&str) -> Result<Vec<u8>, Error> + Send + Sync>;
 
 /// A TMDB client. Matching a show matches the series; episodes keep their parsed season and number.
@@ -69,16 +84,38 @@ impl Tmdb {
         self.search(p, media, false)
     }
 
-    /// An episode's own image, not its series backdrop. Missing episodes/images allow a local still.
-    pub fn episode_still(&self, show: u64, season: u16, episode: u16) -> Result<Option<String>, Error> {
+    /// An episode's own image, name and synopsis, not its series'. A missing episode is all `None`
+    /// (a local still stands in for the image).
+    pub fn episode(&self, show: u64, season: u16, episode: u16) -> Result<Episode, Error> {
         let url = format!("{API}/tv/{show}/season/{season}/episode/{episode}?api_key={}", self.key);
         let body = match (self.fetch)(&url) {
             Ok(body) => body,
-            Err(Error::NotFound) => return Ok(None),
+            Err(Error::NotFound) => return Ok(Episode::default()),
             Err(error) => return Err(error),
         };
         let json: Value = serde_json::from_slice(&body).map_err(|e| Error::Json(e.to_string()))?;
-        Ok(json.get("still_path").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
+        Ok(Episode { still: text(&json, "still_path"), title: text(&json, "name"), overview: text(&json, "overview") })
+    }
+
+    /// The synopsis and title logo of a match, in one request.
+    pub fn details(&self, m: &Match) -> Result<Details, Error> {
+        let kind = match m.media {
+            Media::Movie => "movie",
+            Media::Tv => "tv",
+        };
+        let url = format!(
+            "{API}/{kind}/{}?api_key={}&append_to_response=images&include_image_language=en,null",
+            m.id, self.key
+        );
+        let json: Value = serde_json::from_slice(&(self.fetch)(&url)?).map_err(|e| Error::Json(e.to_string()))?;
+        let logos = json.pointer("/images/logos").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let png = |lang: Option<&str>| {
+            logos.iter().take(100).find_map(|l| {
+                let path = l.get("file_path").and_then(Value::as_str)?;
+                (l.get("iso_639_1").and_then(Value::as_str) == lang && path.ends_with(".png")).then(|| path.to_string())
+            })
+        };
+        Ok(Details { overview: text(&json, "overview"), logo: png(Some("en")).or_else(|| png(None)) })
     }
 
     fn search(&self, p: &Parsed, media: Media, with_year: bool) -> Result<Option<Match>, Error> {
@@ -132,6 +169,11 @@ fn candidate(r: &Value, media: Media, want: &str) -> Option<Match> {
         poster: path("poster_path"),
         backdrop: path("backdrop_path"),
     })
+}
+
+/// A non-empty string field.
+fn text(json: &Value, key: &str) -> Option<String> {
+    json.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string)
 }
 
 /// Percent-encodes everything but unreserved characters.
