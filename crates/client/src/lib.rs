@@ -159,6 +159,17 @@ pub struct Item {
     pub backdrop: Option<String>,
     #[serde(default)]
     pub still: Option<String>,
+    /// The movie's or show's title treatment from TMDB (a transparent PNG artwork name).
+    #[serde(default)]
+    pub logo: Option<String>,
+    /// The movie's or show's synopsis from TMDB.
+    #[serde(default)]
+    pub overview: Option<String>,
+    /// An episode's own name and synopsis from TMDB.
+    #[serde(default)]
+    pub episode_title: Option<String>,
+    #[serde(default)]
+    pub episode_overview: Option<String>,
     /// Unix seconds.
     pub added_at: i64,
     pub size: u64,
