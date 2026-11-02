@@ -77,6 +77,14 @@ Server (Windows service, ReadDirectoryChangesW, owner-only ACLs) and app (Media 
 
 A browser client. Design and cards written when M5 is done.
 
+## iPhone and iPad: standalone player (FLK-24, in parallel)
+
+The first mobile build must be useful with no Flicks server, account or network. Its reference is [Infuse on iPhone and iPad](https://apps.apple.com/us/app/infuse/id1136220934): artwork-led browsing, restrained controls and navigation suited to the available width. Use Flicks assets and Satoshi. This does not change the desktop design.
+
+First acceptance run: import two supported local episodes from Files on an iPhone, and drop them from Files on an iPad. With artwork and matching unavailable, find both under the right show and season, play, seek and resume after relaunch. Correct a misidentified episode with **Fix Match**; reimporting the same file must not duplicate it or undo the correction. These are device-local files, not a server folder or a download. Keep the existing Flicks player as the baseline.
+
+Next, check local-player parity on real media: container/codec coverage, audio and subtitle track selection, and Picture in Picture. Pairing, remote libraries and streaming from Flicks servers are a later phase, not a prerequisite for local playback.
+
 ## After that
 
-Apple TV, iPhone and iPad; Android and Android TV; Jellyfin-compatible API; HLS remux and transcoding; Dolby Vision; HDR output; DTS, TrueHD, passthrough and more audio codecs; PGS and ASS subtitles; skip intro and trickplay; iroh connections and profiles across servers; LAN discovery; offline downloads; Live TV. These stay in the board backlog as reminders, not plans.
+Apple TV; Android and Android TV; Jellyfin-compatible API; HLS remux and transcoding; Dolby Vision; HDR output; DTS, TrueHD, passthrough and more audio codecs; PGS and ASS subtitles; skip intro and trickplay; iroh connections and profiles across servers; LAN discovery; offline downloads; Live TV. These stay in the board backlog as reminders, not plans.
