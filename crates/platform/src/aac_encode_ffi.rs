@@ -17,8 +17,12 @@ pub struct AacEncoder {
 }
 
 impl AacEncoder {
+    pub fn supports_rate(rate: u32) -> bool {
+        [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000].contains(&rate)
+    }
+
     pub fn new(rate: u32) -> Result<Self> {
-        if ![8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000].contains(&rate) {
+        if !Self::supports_rate(rate) {
             return Err(Error::Unsupported("AAC sample rate"));
         }
         let mut input = AudioStreamBasicDescription {

@@ -520,8 +520,7 @@ mod tests {
             assert_eq!(packets[2].pts_us, packets[1].pts_us);
             assert_eq!(packets[2].duration, if tail == 0 { track.duration } else { tail });
             super::super::remux(track, &packets, 1, 0).unwrap();
-            #[cfg(target_os = "macos")]
-            {
+            if flicks_platform::h264_encoder_available() {
                 use super::super::{Rendition, Tier, video};
                 let tier = Tier { name: Rendition::Video(480), width: 128, height: 72, bitrate: 1_200_000 };
                 let (mut init, segment) = video::segment(track, tier, &packets, 1, 0..100, 0, &source.work).unwrap();

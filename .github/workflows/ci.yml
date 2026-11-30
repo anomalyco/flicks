@@ -34,7 +34,7 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
           elif [ "$RUNNER_OS" = Windows ]; then
-            choco install ffmpeg --no-progress -y
+            choco install ffmpeg-full --no-progress -y
           else
             sudo apt-get update
             sudo apt-get install -y ffmpeg libxkbcommon-dev libwayland-dev mesa-vulkan-drivers

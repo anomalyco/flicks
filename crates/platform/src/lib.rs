@@ -5,8 +5,11 @@
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-#[cfg(any(target_os = "macos", test))]
 mod config;
+
+#[cfg(any(windows, target_os = "linux", test))]
+mod avcc;
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod ffi;
@@ -23,12 +26,66 @@ pub use aac_encode_ffi::AacEncoder;
 #[allow(unsafe_code)]
 mod h264_encode_ffi;
 #[cfg(target_os = "macos")]
-pub use h264_encode_ffi::{EncodedVideo, H264Encoder, VideoSample};
+pub use h264_encode_ffi::H264Encoder;
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_aac_encode_ffi;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_mf;
+#[cfg(windows)]
+pub use win_aac_encode_ffi::AacEncoder;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win_h264_encode_ffi;
+#[cfg(windows)]
+pub use win_h264_encode_ffi::H264Encoder;
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod vaapi_encode_ffi;
+#[cfg(target_os = "linux")]
+pub use vaapi_encode_ffi::H264Encoder;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 #[path = "permissions_ffi.rs"]
 pub mod permissions;
+
+pub struct VideoSample {
+    pub pts_us: i64,
+    /// H.264 access unit, four-byte big-endian NAL lengths (not Annex B).
+    pub data: Vec<u8>,
+    pub idr: bool,
+}
+
+#[derive(Default)]
+pub struct EncodedVideo {
+    /// Exact AVCDecoderConfigurationRecord supplied by the compressor.
+    pub avcc: Vec<u8>,
+    pub samples: Vec<VideoSample>,
+}
+
+/// Whether this machine has a working platform H.264 encoder for HLS transcoding.
+pub fn h264_encoder_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(windows)]
+    {
+        win_h264_encode_ffi::is_available()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        vaapi_encode_ffi::is_available()
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    {
+        false
+    }
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -147,12 +204,10 @@ impl Decoder {
 
     /// Inspect a hardware-compatible avcC/hvcC without starting a codec session.
     /// Used to avoid advertising an unsupported transcode format or source size.
-    #[cfg(target_os = "macos")]
     pub fn transcode_format(codec: Codec, configuration: &[u8]) -> Result<FrameInfo> {
         Ok(Self::transcode_info(codec, configuration)?.frame)
     }
 
-    #[cfg(target_os = "macos")]
     fn transcode_info(codec: Codec, configuration: &[u8]) -> Result<config::StreamInfo> {
         let info = config::StreamInfo::parse(codec, configuration)?;
         if u64::from(info.frame.width) * u64::from(info.frame.height) > 4096 * 2304 {
@@ -747,13 +802,87 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn platform_h264_encoder_nv12_roundtrip_or_unsupported() {
+        assert!(H264Encoder::new(1920, 0, 3_000_000, 41667).is_err());
+        assert!(H264Encoder::new(1279, 720, 3_000_000, 41667).is_err());
+        let available = h264_encoder_available();
+        #[cfg(windows)]
+        assert!(available, "Windows Media Foundation H.264 encoder must be available");
+        if !available {
+            assert!(matches!(H264Encoder::new(160, 122, 600_000, 41667), Err(Error::Unsupported(_))));
+            return;
+        }
+        let (w, h) = (160u16, 122u16);
+        let mut enc = H264Encoder::new(w, h, 600_000, 41667).unwrap();
+        let mut y = vec![16u8; usize::from(w) * usize::from(h)];
+        let uv = vec![128u8; usize::from(w) * usize::from(h) / 2];
+        for i in 0..16u8 {
+            for (row, line) in y.chunks_exact_mut(usize::from(w)).enumerate() {
+                for (col, px) in line.iter_mut().enumerate() {
+                    *px = 16 + (((row + col + usize::from(i) * 8) * 3) % 219) as u8;
+                }
+            }
+            enc.encode_nv12(&y, &uv, i64::from(i) * 41667, i == 9).unwrap();
+        }
+        #[cfg(windows)]
+        let hw = enc.is_hardware();
+        let out = enc.finish().unwrap();
+        #[cfg(windows)]
+        eprintln!(
+            "Windows MF H.264 encoder: hardware={hw}, avcc={:02x?}, samples={}",
+            out.avcc.get(1..4),
+            out.samples.len()
+        );
+        assert_eq!(out.samples.len(), 16);
+        assert!(out.samples[0].idr, "first frame must be IDR");
+        assert!(out.samples[9].idr, "forced keyframe at frame 9 must be IDR");
+        for (i, s) in out.samples.iter().enumerate() {
+            assert_eq!(s.pts_us, i as i64 * 41667);
+            assert!(!s.data.is_empty());
+        }
+        let info = config::StreamInfo::parse(Codec::H264, &out.avcc).unwrap();
+        assert_eq!((info.frame.crop.2, info.frame.crop.3), (u32::from(w), u32::from(h)));
+        assert_eq!(info.reorder, 0);
+        // Verify ffmpeg decodes the produced CMAF MP4 cleanly.
+        if let Some(ffmpeg) = flicks_testkit::ffmpeg() {
+            use flicks_container::isobmff::{AvcConfig, SampleEntry, TrackConfig, WriteSample, cmaf};
+            let avcc = AvcConfig::parse(&out.avcc).unwrap();
+            let mut mp4 =
+                cmaf::write_init_segment(&[TrackConfig::new(SampleEntry::avc(avcc, w, h), 1_000_000)]).unwrap();
+            let samples: Vec<_> = out
+                .samples
+                .iter()
+                .map(|s| WriteSample { data: &s.data, duration: 41667, composition_offset: 0, is_sync: s.idr })
+                .collect();
+            mp4.extend(cmaf::write_media_segment(1, 0, &samples).unwrap());
+            let path = flicks_testkit::temp_path(&flicks_testkit::fixtures_dir("platform").join("h264-enc.mp4"));
+            std::fs::write(&path, mp4).unwrap();
+            let res = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-xerror", "-i"])
+                .arg(&path)
+                .args(["-f", "null", "-"])
+                .output()
+                .unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+            assert!(res.stderr.is_empty(), "{}", String::from_utf8_lossy(&res.stderr));
+        }
+        let mut enc = H264Encoder::new(w, h, 600_000, 41667).unwrap();
+        enc.encode_nv12(&y, &uv, 10, false).unwrap();
+        assert!(enc.encode_nv12(&y, &uv, 10, false).is_err());
+        assert!(enc.finish().is_err());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", windows))]
     fn aac_stereo_encoder_is_bounded_and_flushes() {
         assert!(AacEncoder::new(0).is_err());
         assert!(AacEncoder::new(96000).is_err());
         assert!(AacEncoder::new(48000).unwrap().encode(&[0.0]).is_err());
         assert!(AacEncoder::new(48000).unwrap().encode(&[f32::NAN, 0.0]).is_err());
-        for rate in [8000, 44100, 48000] {
+        let rates: &[u32] = if cfg!(windows) { &[44100, 48000] } else { &[8000, 44100, 48000] };
+        for &rate in rates {
             let encoder = AacEncoder::new(rate).unwrap();
             let priming = encoder.priming_frames();
             let packets = encoder.encode(&vec![0.0; 8192]).unwrap();
@@ -765,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn aac_priming_trim_preserves_impulse_position() {
         use flicks_container::isobmff::{SampleEntry, TrackConfig, WriteSample, cmaf};
         let ffmpeg = flicks_testkit::require_ffmpeg!();

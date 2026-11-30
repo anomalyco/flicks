@@ -8,6 +8,7 @@ version = 2
 yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained but only reachable through iroh; no replacement available" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; still required transitively by iroh via wmi and flicks-testkit" },
 ]
 
 [licenses]

@@ -3,9 +3,7 @@
 mod mkv;
 mod mp4;
 mod rendition;
-#[cfg(target_os = "macos")]
 mod stereo;
-#[cfg(target_os = "macos")]
 mod video;
 
 use super::{CancelOnDrop, Work, boundaries, cmaf, invalid, permits, playlist};
@@ -18,7 +16,6 @@ use hyper::body::Bytes;
 pub(crate) use rendition::Cache;
 use rendition::Rendition;
 pub(super) use rendition::Resource;
-#[cfg(target_os = "macos")]
 use rendition::Tier;
 use std::{
     fs::File,
@@ -220,7 +217,6 @@ fn generate(
     } else {
         rendition::ladder(video, &cuts, source_bps)
     };
-    #[cfg(target_os = "macos")]
     let tiers = if !tiers.is_empty()
         && (!video::supported(video) || tracks.iter().filter(|t| !t.video).any(|t| !stereo::supported(t)))
     {
@@ -259,40 +255,38 @@ fn generate(
             cmaf::write_init_segment(std::slice::from_ref(&track.config)).map_err(invalid)?.into(),
         ));
     }
-    #[cfg(target_os = "macos")]
     if matches!(resource, Resource::Init(Rendition::Stereo(_))) {
         return Ok(("video/mp4", stereo::init(track)?.into()));
     }
     let encoded = !matches!(r, Rendition::Direct(_));
+    // Linux stereo rendition passes through stereo AAC-LC without re-encoding, so it uses
+    // unpadded segment cuts just like Direct audio.
+    let padded = matches!(r, Rendition::Video(_))
+        || (matches!(r, Rendition::Stereo(_)) && cfg!(any(target_os = "macos", windows)));
     let delay = rescale(delay_ticks, video.config.timescale, track.config.timescale)?;
     let packets = match &mut source {
-        Source::Mkv(s) => s.packets(track, start, end, encoded)?,
-        Source::Mp4(s) => s.packets(track, start, end, encoded)?,
+        Source::Mkv(s) => s.packets(track, start, end, padded)?,
+        Source::Mp4(s) => s.packets(track, start, end, padded)?,
     };
     work.check()?;
     let sequence = u32::try_from(seq + 1).map_err(invalid)?;
     if !encoded {
         return Ok(("video/mp4", remux(track, &packets, sequence, delay)?.into()));
     }
-    #[cfg(target_os = "macos")]
-    {
-        let key = key.ok_or_else(|| invalid("missing encode key"))?;
-        if let Some(tier) = tier {
-            let (init, media) = video::segment(track, tier, &packets, sequence, start..end, delay_us, work)?;
-            let (init, media) = (Bytes::from(init), Bytes::from(media));
-            if cache.get(&key, Resource::Init(r)).is_some_and(|prior| prior != init) {
-                return Err(invalid("rendition configuration changed"));
-            }
-            cache.insert(&key, Resource::Init(r), &init);
-            cache.insert(&key, Resource::Segment(r, seq), &media);
-            return Ok(("video/mp4", if matches!(resource, Resource::Init(_)) { init } else { media }));
+    let key = key.ok_or_else(|| invalid("missing encode key"))?;
+    if let Some(tier) = tier {
+        let (init, media) = video::segment(track, tier, &packets, sequence, start..end, delay_us, work)?;
+        let (init, media) = (Bytes::from(init), Bytes::from(media));
+        if cache.get(&key, Resource::Init(r)).is_some_and(|prior| prior != init) {
+            return Err(invalid("rendition configuration changed"));
         }
-        let bytes: Bytes = stereo::segment(track, &packets, seq, start, end, delay_us, work)?.into();
-        cache.insert(&key, resource, &bytes);
-        Ok(("video/mp4", bytes))
+        cache.insert(&key, Resource::Init(r), &init);
+        cache.insert(&key, Resource::Segment(r, seq), &media);
+        return Ok(("video/mp4", if matches!(resource, Resource::Init(_)) { init } else { media }));
     }
-    #[cfg(not(target_os = "macos"))]
-    Err(io::ErrorKind::NotFound.into())
+    let bytes: Bytes = stereo::segment(track, &packets, seq, start, end, delay_us, work)?.into();
+    cache.insert(&key, resource, &bytes);
+    Ok(("video/mp4", bytes))
 }
 
 fn remux(track: &Track, packets: &[Packet], seq: u32, delay: u64) -> io::Result<Vec<u8>> {
@@ -334,7 +328,7 @@ mod tests {
     use flicks_container::{isobmff, matroska::Demuxer};
     use std::fs::File;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[tokio::test]
     async fn busy_encoders_serve_playlists_and_hits_and_cancel_on_disconnect() {
         use super::super::ENCODERS;
@@ -350,6 +344,11 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let path = root.join("episode.mp4");
         // A short first cut to cache and a long second cut, available in two real VT tiers.
+        let source = if cfg!(target_os = "macos") || !cfg!(debug_assertions) {
+            "testsrc2=size=1440x810:rate=25:duration=24"
+        } else {
+            "testsrc2=size=1440x810:rate=25:duration=12"
+        };
         let out = std::process::Command::new(ffmpeg)
             .args([
                 "-v",
@@ -357,7 +356,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=1440x810:rate=25:duration=24",
+                source,
                 "-c:v",
                 "libx264",
                 "-preset",
