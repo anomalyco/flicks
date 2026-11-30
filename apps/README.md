@@ -5,7 +5,7 @@ Every Flicks app lives here, beside the Rust crates in `../crates`.
 | Path | App | Build system |
 |---|---|---|
 | `desktop/` | Flicks for macOS, then Linux and Windows (Rune): library, player, and Server screens for admins | Cargo, package `flicks-desktop` |
-| `apple/` | Later: Flicks for iOS, iPadOS and tvOS (SwiftUI shells on the Rust client core and player) | Xcode project; links `flicks-ffi` as an XCFramework |
+| `apple/` | Flicks for iPhone and iPad: native SwiftUI with Liquid Glass, the protocol in Swift (`FlicksKit`), AVPlayer HLS ([`apple/README.md`](apple/README.md)) | XcodeGen (`apple/project.yml`) and SwiftPM |
 | `android/` | Later: Flicks for Android phones, Android TV and Fire TV (Compose shells on the same core) | Gradle; loads `flicks-ffi` through JNI |
 | `web/` | Flicks in the browser: the same screens (`crates/ui`) on Rune's web host, served by the server at `/` (`flicks serve --web`) | Cargo, package `flicks-web`; `web/build.sh` makes the folder to serve |
 
