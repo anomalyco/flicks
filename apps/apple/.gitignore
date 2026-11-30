@@ -1,0 +1,7 @@
+Flicks.xcodeproj/
+Flicks/Info.plist
+FlicksKit/.build/
+FlicksKit/.swiftpm/
+build/
+DerivedData/
+*.xcuserstate
