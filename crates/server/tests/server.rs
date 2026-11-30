@@ -573,27 +573,34 @@ async fn hls_case(video_codec: &str, audio_codec: &str, open_gop: bool) {
     let last_segment_path = reference.path().join("last-segment.mp4");
     std::fs::write(&last_segment_path, &last_video).unwrap();
     if hls_input_seek {
-        for seek in ["0", "8"] {
-            let decoded = Command::new(&ffmpeg)
-                .args(["-v", "error", "-xerror", "-rw_timeout", "10000000", "-ss", seek, "-i"])
+        // Start-of-stream playback omits -ss 0 because FFmpeg <= 8.1 fails to seek before
+        // segment 0's non-zero B-frame reorder start_time; mid-stream seek exercises -ss 8.
+        for seek in [None, Some("8")] {
+            let mut cmd = Command::new(&ffmpeg);
+            cmd.args(["-v", "error", "-xerror", "-rw_timeout", "10000000"]);
+            if let Some(seek) = seek {
+                cmd.args(["-ss", seek]);
+            }
+            let decoded = cmd
+                .arg("-i")
                 .arg(&url)
                 .args(["-t", "2", "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
                 .output()
                 .unwrap();
-            assert!(decoded.status.success(), "seek {seek}: {}", String::from_utf8_lossy(&decoded.stderr));
+            assert!(decoded.status.success(), "seek {seek:?}: {}", String::from_utf8_lossy(&decoded.stderr));
             if open_gop && video_codec == "h264" {
                 // x264 recovery-point seeks also warn on the original MKV. Require
                 // the same pixels below; do not mistake a source warning for remux loss.
-                let source = Command::new(&ffmpeg)
-                    .args(["-v", "error", "-xerror", "-ss", seek, "-i"])
-                    .arg(&source_input)
-                    .args(["-t", "2", "-f", "null", "-"])
-                    .output()
-                    .unwrap();
+                let mut src = Command::new(&ffmpeg);
+                src.args(["-v", "error", "-xerror"]);
+                if let Some(seek) = seek {
+                    src.args(["-ss", seek]);
+                }
+                let source = src.arg("-i").arg(&source_input).args(["-t", "2", "-f", "null", "-"]).output().unwrap();
                 assert!(source.status.success());
                 assert_eq!(decoded.stderr.is_empty(), source.stderr.is_empty());
             } else {
-                assert!(decoded.stderr.is_empty(), "seek {seek}: {}", String::from_utf8_lossy(&decoded.stderr));
+                assert!(decoded.stderr.is_empty(), "seek {seek:?}: {}", String::from_utf8_lossy(&decoded.stderr));
             }
         }
     } else {
@@ -697,7 +704,7 @@ async fn hls_case(video_codec: &str, audio_codec: &str, open_gop: bool) {
         )
     };
     for target in [0.0, 8.0] {
-        let (hls, frame) = audio_time(&url, target + delay, hls_input_seek);
+        let (hls, frame) = audio_time(&url, target + delay, hls_input_seek && target > 0.0);
         let (source, _) = audio_time(source_input.to_str().unwrap(), target, true);
         let error = (hls - delay - source).abs();
         eprintln!(
@@ -2869,4 +2876,170 @@ async fn transcode_ladder_avplayer() {
             assert!(!log.contains(tag), "{name} contains an HLS grant");
         }
     }
+}
+
+/// Cross-platform HLS transcode oracle: verifies v720/v480 SDR BT.709 H.264 and stereo AAC
+/// renditions with ffprobe/ffmpeg wherever a platform H.264 encoder is available (macOS VT,
+/// Windows MF, Linux VA-API), and verifies clean direct-remux fallback when unavailable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_transcode_oracle() {
+    use serde_json::Value;
+    use std::process::Command;
+    use std::time::Instant;
+
+    let (ffmpeg, ffprobe) = flicks_testkit::require_oracles!();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("Transcode.2026.mp4");
+    // 1440x810 at ~6 Mbps exceeds both v720 (3 Mbps) and v480 (1.2 Mbps). On macOS/Windows use
+    // 5.1 AC-3 so stereo AAC downmix + encoding is exercised too; on Linux use stereo AAC-LC.
+    let (audio_filter, audio_codec) = if cfg!(any(target_os = "macos", windows)) {
+        ("sine=frequency=440:sample_rate=48000:duration=8,aformat=channel_layouts=5.1", "ac3")
+    } else {
+        ("sine=frequency=440:sample_rate=48000:duration=8,aformat=channel_layouts=stereo", "aac")
+    };
+    let out = Command::new(&ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1440x810:rate=24:duration=8",
+            "-f",
+            "lavfi",
+            "-i",
+            audio_filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "96",
+            "-keyint_min",
+            "96",
+            "-sc_threshold",
+            "0",
+            "-b:v",
+            "6M",
+            "-minrate",
+            "5M",
+            "-maxrate",
+            "6M",
+            "-bufsize",
+            "6M",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            audio_codec,
+        ])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let server = start("hls-transcode-oracle").await;
+    let viewer = pair_device(&server, server.addr, pinned(&server.state), "viewer", false).await;
+    let _: Folder = server
+        .root
+        .call(Method::POST, "/admin/folders", Some(&AddFolder { path: dir.path().to_string_lossy().into_owned() }))
+        .await
+        .unwrap();
+    let items = catalog_ready(&viewer, 1).await;
+    let id = items[0]["item"]["id"].as_i64().unwrap();
+    let root = format!("/hls/{id}");
+    let fetch = |path: String| {
+        let addr = server.addr;
+        let tls = pinned(&server.state);
+        let key = viewer.key.clone();
+        let skey = viewer.server_key.clone();
+        async move {
+            let auth = sign(&key, &skey, "GET", &path, b"", b"", flicks_server::unix_now());
+            https(addr, tls, signed_request(Method::GET, &path, &auth, None, b"")).await.unwrap()
+        }
+    };
+
+    let master_resp = fetch(format!("{root}/master.m3u8")).await;
+    assert_eq!(master_resp.status, StatusCode::OK);
+    let master = String::from_utf8(master_resp.body.to_vec()).unwrap();
+
+    if !flicks_platform::h264_encoder_available() {
+        assert!(!master.contains("v480.m3u8"), "unexpected transcoded tier without platform encoder: {master}");
+        assert!(!master.contains("v720.m3u8"), "unexpected transcoded tier without platform encoder: {master}");
+        assert!(!master.contains(r#"GROUP-ID="stereo""#), "unexpected stereo group without encoder: {master}");
+        assert_eq!(fetch(format!("{root}/v480.m3u8")).await.status, StatusCode::NOT_FOUND);
+        return;
+    }
+
+    assert!(master.contains("v720.m3u8"), "missing v720 tier: {master}");
+    assert!(master.contains("v480.m3u8"), "missing v480 tier: {master}");
+    assert!(master.contains(r#"GROUP-ID="stereo""#), "missing stereo audio group: {master}");
+
+    let t = Instant::now();
+    let v_init = fetch(format!("{root}/v480/init.mp4")).await;
+    assert_eq!(v_init.status, StatusCode::OK, "v480/init.mp4 failed");
+    let v_seg0 = fetch(format!("{root}/v480/0.m4s")).await;
+    assert_eq!(v_seg0.status, StatusCode::OK, "v480/0.m4s failed");
+    let v_seg1 = fetch(format!("{root}/v480/1.m4s")).await;
+    assert_eq!(v_seg1.status, StatusCode::OK, "v480/1.m4s failed");
+    let video_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let mut v_mp4 = v_init.body.to_vec();
+    v_mp4.extend_from_slice(&v_seg0.body);
+    v_mp4.extend_from_slice(&v_seg1.body);
+    let v_path = dir.path().join("v480.mp4");
+    std::fs::write(&v_path, &v_mp4).unwrap();
+    let probe =
+        Command::new(&ffprobe).args(["-v", "error", "-show_streams", "-of", "json"]).arg(&v_path).output().unwrap();
+    assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
+    let doc: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let stream = &doc["streams"][0];
+    assert_eq!(stream["codec_name"], "h264");
+    assert_eq!(stream["width"], 854);
+    assert_eq!(stream["height"], 480);
+    let dec = Command::new(&ffmpeg)
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(&v_path)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(dec.status.success(), "{}", String::from_utf8_lossy(&dec.stderr));
+    assert!(dec.stderr.is_empty(), "{}", String::from_utf8_lossy(&dec.stderr));
+
+    let t = Instant::now();
+    let a_init = fetch(format!("{root}/a1/init.mp4")).await;
+    assert_eq!(a_init.status, StatusCode::OK, "a1/init.mp4 failed");
+    let a_seg0 = fetch(format!("{root}/a1/0.m4s")).await;
+    assert_eq!(a_seg0.status, StatusCode::OK, "a1/0.m4s failed");
+    let a_seg1 = fetch(format!("{root}/a1/1.m4s")).await;
+    assert_eq!(a_seg1.status, StatusCode::OK, "a1/1.m4s failed");
+    let audio_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let mut a_mp4 = a_init.body.to_vec();
+    a_mp4.extend_from_slice(&a_seg0.body);
+    a_mp4.extend_from_slice(&a_seg1.body);
+    let a_path = dir.path().join("stereo.mp4");
+    std::fs::write(&a_path, &a_mp4).unwrap();
+    let probe =
+        Command::new(&ffprobe).args(["-v", "error", "-show_streams", "-of", "json"]).arg(&a_path).output().unwrap();
+    assert!(probe.status.success(), "{}", String::from_utf8_lossy(&probe.stderr));
+    let doc: Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let stream = &doc["streams"][0];
+    assert_eq!(stream["codec_name"], "aac");
+    assert_eq!(stream["channels"], 2);
+    assert_eq!(stream["sample_rate"], "48000");
+    let dec = Command::new(&ffmpeg)
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(&a_path)
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(dec.status.success(), "{}", String::from_utf8_lossy(&dec.stderr));
+    assert!(dec.stderr.is_empty(), "{}", String::from_utf8_lossy(&dec.stderr));
+
+    eprintln!(
+        "HLS_TRANSCODE_ORACLE v480(8s)={video_ms:.1}ms ({} B) stereo(8s)={audio_ms:.1}ms ({} B)",
+        v_mp4.len(),
+        a_mp4.len()
+    );
 }

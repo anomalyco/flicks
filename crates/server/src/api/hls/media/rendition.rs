@@ -92,7 +92,7 @@ pub(super) struct Tier {
 
 pub(super) fn ladder(video: &Track, cuts: &[u64], source_bps: u64) -> Vec<Tier> {
     let Some(v) = &video.config.entry.video else { return vec![] };
-    if !cfg!(target_os = "macos")
+    if !flicks_platform::h264_encoder_available()
         || !cuts.windows(2).all(|w| w[1] - w[0] <= 32_000)
         || !(16_666..=1_000_000)
             .contains(&(u64::from(video.duration) * u64::from(TS) / u64::from(video.config.timescale)))
@@ -199,7 +199,7 @@ pub(super) struct FileKey {
     oshash: String,
     size: u64,
     modified: SystemTime,
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     identity: (u64, u64, i64, i64),
 }
 impl FileKey {
@@ -209,7 +209,7 @@ impl FileKey {
             oshash: item.oshash.clone(),
             size: item.size,
             modified: meta.modified()?,
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             identity: {
                 use std::os::unix::fs::MetadataExt;
                 (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
@@ -231,7 +231,6 @@ impl Cache {
         entries.push_front(hit);
         Some(bytes)
     }
-    #[cfg(target_os = "macos")]
     pub(super) fn insert(&self, key: &FileKey, r: Resource, bytes: &Bytes) {
         const MAX: usize = 32 << 20;
         if bytes.len() > MAX {
@@ -248,7 +247,7 @@ impl Cache {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use flicks_container::isobmff::{AvcConfig, SampleEntry, TrackConfig};
@@ -267,6 +266,10 @@ mod tests {
         let cuts = [0, 4021, 8021, 12021];
         let dims =
             |v: &Track, rate: u64| ladder(v, &cuts, rate).iter().map(|t| (t.width, t.height)).collect::<Vec<_>>();
+        if !flicks_platform::h264_encoder_available() {
+            assert!(dims(&track, 12_000_000).is_empty());
+            return;
+        }
         assert_eq!(dims(&track, 12_000_000), [(1920, 1080), (1280, 720), (854, 480)]);
         assert_eq!(dims(&track, 3_000_000), [(854, 480)]);
         assert!(ladder(&track, &[0, 33000], 12_000_000).is_empty());
@@ -277,8 +280,14 @@ mod tests {
     #[test]
     fn cached_fragments_follow_recency_and_file_revision() {
         let cache = Cache::default();
-        let key =
-            FileKey { id: 1, oshash: "a".into(), size: 8, modified: SystemTime::UNIX_EPOCH, identity: (1, 2, 3, 4) };
+        let key = FileKey {
+            id: 1,
+            oshash: "a".into(),
+            size: 8,
+            modified: SystemTime::UNIX_EPOCH,
+            #[cfg(unix)]
+            identity: (1, 2, 3, 4),
+        };
         let r = |n| Resource::Segment(Rendition::Video(720), n);
         let data = Bytes::from_static(b"sample");
         for i in 0..16 {
@@ -287,7 +296,13 @@ mod tests {
         assert_eq!(cache.get(&key, r(0)), Some(data.clone()));
         cache.insert(&key, r(16), &data);
         assert!(cache.get(&key, r(1)).is_none());
-        assert!(cache.get(&FileKey { identity: (2, 3, 4, 5), ..key.clone() }, r(0)).is_none());
+        let revised = FileKey {
+            size: 9,
+            #[cfg(unix)]
+            identity: (2, 3, 4, 5),
+            ..key.clone()
+        };
+        assert!(cache.get(&revised, r(0)).is_none());
         assert_eq!(cache.get(&key, r(0)), Some(data));
     }
 }

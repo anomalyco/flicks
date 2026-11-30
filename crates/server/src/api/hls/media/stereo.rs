@@ -1,16 +1,24 @@
-//! Independent AAC-LC stereo segments on one absolute AAC sample grid.
-#![cfg(target_os = "macos")]
+//! Independent AAC-LC stereo segments on one absolute AAC sample grid (macOS & Windows),
+//! or direct stereo AAC-LC pass-through on Linux when no OS AAC encoder exists.
 
 use super::{Packet, Track, Work, invalid};
+#[cfg(any(target_os = "macos", windows))]
 use flicks_audio::{Channel, interleave, layout, mix};
-use flicks_container::isobmff::{CodecConfig, SampleEntry, TrackConfig, WriteSample, cmaf};
+use flicks_container::isobmff::{CodecConfig, cmaf};
+#[cfg(any(target_os = "macos", windows))]
+use flicks_container::isobmff::{SampleEntry, TrackConfig, WriteSample};
+#[cfg(any(target_os = "macos", windows))]
 use flicks_platform::AacEncoder;
 use std::io;
 
+#[cfg(any(target_os = "macos", windows))]
 const FRAME: u64 = 1024;
+#[cfg(any(target_os = "macos", windows))]
 const PREROLL: usize = 4096;
+#[cfg(any(target_os = "macos", windows))]
 const MAX_PACKETS: usize = 8192;
 
+#[cfg(any(target_os = "macos", windows))]
 fn output_config(track: &Track) -> io::Result<TrackConfig> {
     let rate = match &track.config.entry.codec {
         CodecConfig::Aac(c) => {
@@ -32,6 +40,9 @@ fn output_config(track: &Track) -> io::Result<TrackConfig> {
         }
         _ => return Err(invalid("unsupported stereo source")),
     };
+    if !AacEncoder::supports_rate(rate) {
+        return Err(invalid("stereo sample rate"));
+    }
     let index = flicks_aac::SAMPLE_RATES
         .iter()
         .position(|r| *r == rate)
@@ -43,14 +54,46 @@ fn output_config(track: &Track) -> io::Result<TrackConfig> {
     Ok(config)
 }
 
+#[cfg(not(any(target_os = "macos", windows)))]
+fn is_stereo_aac_lc(track: &Track) -> bool {
+    let CodecConfig::Aac(c) = &track.config.entry.codec else { return false };
+    if c.asc.len() > 64 {
+        return false;
+    }
+    let Ok(config) = flicks_aac::AudioSpecificConfig::parse(&c.asc) else { return false };
+    config.object_type == 2
+        && !config.sbr
+        && !config.ps
+        && !config.frame_length_flag
+        && track.config.entry.audio.as_ref().is_some_and(|a| a.channels == 2)
+}
+
 pub(super) fn supported(track: &Track) -> bool {
-    output_config(track).is_ok()
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        output_config(track).is_ok()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        is_stereo_aac_lc(track)
+    }
 }
 
 pub(super) fn init(track: &Track) -> io::Result<Vec<u8>> {
-    cmaf::write_init_segment(&[output_config(track)?]).map_err(invalid)
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        cmaf::write_init_segment(&[output_config(track)?]).map_err(invalid)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        if !is_stereo_aac_lc(track) {
+            return Err(invalid("stereo AAC pass-through requires stereo AAC-LC"));
+        }
+        cmaf::write_init_segment(std::slice::from_ref(&track.config)).map_err(invalid)
+    }
 }
 
+#[cfg(any(target_os = "macos", windows))]
 // Ceiling on the absolute grid, not a rounded segment duration: the preceding
 // end is exactly the following start even at 44.1 kHz and nonintegral cuts.
 fn boundary(ms: u64, rate: u32) -> io::Result<u64> {
@@ -58,6 +101,7 @@ fn boundary(ms: u64, rate: u32) -> io::Result<u64> {
     u64::try_from(frames.div_ceil(1000 * u128::from(FRAME)) * u128::from(FRAME)).map_err(invalid)
 }
 
+#[cfg(any(target_os = "macos", windows))]
 pub(super) fn segment(
     track: &Track,
     packets: &[Packet],
@@ -89,8 +133,8 @@ pub(super) fn segment(
     }
     let encoder = AacEncoder::new(rate).map_err(invalid)?;
     let priming = encoder.priming_frames() as usize;
-    // Apple's encoder has a non-packet-aligned delay (normally 2112). Padding
-    // *before* the real preroll makes delay + padding + preroll whole packets.
+    // The OS encoder may have a non-packet-aligned delay (2112 on macOS, 1600 on Windows).
+    // Padding *before* the real preroll makes delay + padding + preroll whole packets.
     // Discard those packets rather than adding an edit list or silence per cut.
     let padding = (FRAME as usize - priming % FRAME as usize) % FRAME as usize;
     let skip = (priming + padding + PREROLL) / FRAME as usize;
@@ -195,7 +239,27 @@ pub(super) fn segment(
     cmaf::write_media_segment(sequence, base, &samples).map_err(invalid)
 }
 
-#[cfg(test)]
+#[cfg(not(any(target_os = "macos", windows)))]
+pub(super) fn segment(
+    track: &Track,
+    packets: &[Packet],
+    seq: usize,
+    _start_ms: u64,
+    _end_ms: u64,
+    delay_us: u64,
+    work: &Work,
+) -> io::Result<Vec<u8>> {
+    work.check()?;
+    if !is_stereo_aac_lc(track) {
+        return Err(invalid("stereo AAC pass-through requires stereo AAC-LC"));
+    }
+    let sequence = u32::try_from(seq).map_err(invalid)?.checked_add(1).ok_or_else(|| invalid("segment sequence"))?;
+    let delay = u64::try_from((u128::from(delay_us) * u128::from(track.config.timescale) + 500_000) / 1_000_000)
+        .map_err(invalid)?;
+    super::remux(track, packets, sequence, delay)
+}
+
+#[cfg(all(test, any(target_os = "macos", windows)))]
 mod tests {
     use super::*;
 
