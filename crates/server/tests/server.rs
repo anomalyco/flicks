@@ -67,31 +67,43 @@ fn stills_software_codecs_and_hostile_files() {
     let ffmpeg = flicks_testkit::require_ffmpeg!();
     let dir = tempfile::tempdir().unwrap();
     let jpg = dir.path().join("still.jpg");
-    for (codec, ext) in [("libx264", "mp4"), ("libx265", "mp4"), ("libvpx-vp9", "webm"), ("libsvtav1", "mp4")] {
+    let av1_encoder = if flicks_testkit::ffmpeg_has_encoder(&ffmpeg, "libsvtav1") {
+        Some("libsvtav1")
+    } else if flicks_testkit::ffmpeg_has_encoder(&ffmpeg, "libaom-av1") {
+        Some("libaom-av1")
+    } else {
+        flicks_testkit::skip("stills_software_codecs_and_hostile_files", "ffmpeg lacks libsvtav1 and libaom-av1");
+        None
+    };
+    let mut cases = vec![("libx264", "mp4"), ("libx265", "mp4"), ("libvpx-vp9", "webm")];
+    if let Some(av1) = av1_encoder {
+        cases.push((av1, "mp4"));
+    }
+    for (codec, ext) in cases {
         let path = dir.path().join(format!("{codec}.{ext}"));
-        let result = Command::new(&ffmpeg)
-            .args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=160x96:rate=12",
-                "-t",
-                "2",
-                "-c:v",
-                codec,
-                "-g",
-                "12",
-                "-pix_fmt",
-                "yuv420p",
-                "-threads",
-                "1",
-                "-y",
-            ])
-            .arg(&path)
-            .output()
-            .unwrap();
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x96:rate=12",
+            "-t",
+            "2",
+            "-c:v",
+            codec,
+            "-g",
+            "12",
+            "-pix_fmt",
+            "yuv420p",
+            "-threads",
+            "1",
+        ]);
+        if codec == "libaom-av1" {
+            cmd.args(["-cpu-used", "8"]);
+        }
+        let result = cmd.arg("-y").arg(&path).output().unwrap();
         assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
         assert!(still_worker(&path, &jpg, &[400, 1200]), "{codec}");
         let image = image::open(&jpg).unwrap().to_rgb8();
@@ -552,27 +564,58 @@ async fn hls_case(video_codec: &str, audio_codec: &str, open_gop: bool) {
         String::from_utf8_lossy(&probe.stderr)
     );
     assert!(streams["streams"].as_array().unwrap().iter().any(|s| s["codec_name"] == audio_codec));
-    for seek in ["0", "8"] {
+    // FFmpeg < 8.0 (including Ubuntu 24.04's stock 6.1.1) fails to reset the nested
+    // mov demuxer's fragment index after hls_read_seek resets pb.pos = 0 (Trac #7359,
+    // fixed in FFmpeg commit 380a518c43), breaking -ss and -read_intervals on fMP4 HLS.
+    let hls_input_seek = flicks_testkit::ffmpeg_version(&ffmpeg)
+        .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+        .is_some_and(|major| major >= 8);
+    let last_segment_path = reference.path().join("last-segment.mp4");
+    std::fs::write(&last_segment_path, &last_video).unwrap();
+    if hls_input_seek {
+        for seek in ["0", "8"] {
+            let decoded = Command::new(&ffmpeg)
+                .args(["-v", "error", "-xerror", "-rw_timeout", "10000000", "-ss", seek, "-i"])
+                .arg(&url)
+                .args(["-t", "2", "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            assert!(decoded.status.success(), "seek {seek}: {}", String::from_utf8_lossy(&decoded.stderr));
+            if open_gop && video_codec == "h264" {
+                // x264 recovery-point seeks also warn on the original MKV. Require
+                // the same pixels below; do not mistake a source warning for remux loss.
+                let source = Command::new(&ffmpeg)
+                    .args(["-v", "error", "-xerror", "-ss", seek, "-i"])
+                    .arg(&source_input)
+                    .args(["-t", "2", "-f", "null", "-"])
+                    .output()
+                    .unwrap();
+                assert!(source.status.success());
+                assert_eq!(decoded.stderr.is_empty(), source.stderr.is_empty());
+            } else {
+                assert!(decoded.stderr.is_empty(), "seek {seek}: {}", String::from_utf8_lossy(&decoded.stderr));
+            }
+        }
+    } else {
+        // Without FFmpeg 8's fMP4 HLS input-seek fix, verify start-of-stream playback on the
+        // HLS URL and random-access decode directly on the standalone 8 s init+media segment.
         let decoded = Command::new(&ffmpeg)
-            .args(["-v", "error", "-xerror", "-rw_timeout", "10000000", "-ss", seek, "-i"])
+            .args(["-v", "error", "-xerror", "-rw_timeout", "10000000", "-i"])
             .arg(&url)
             .args(["-t", "2", "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
             .output()
             .unwrap();
-        assert!(decoded.status.success(), "seek {seek}: {}", String::from_utf8_lossy(&decoded.stderr));
-        if open_gop && video_codec == "h264" {
-            // x264 recovery-point seeks also warn on the original MKV. Require
-            // the same pixels below; do not mistake a source warning for remux loss.
-            let source = Command::new(&ffmpeg)
-                .args(["-v", "error", "-xerror", "-ss", seek, "-i"])
-                .arg(&source_input)
-                .args(["-t", "2", "-f", "null", "-"])
-                .output()
-                .unwrap();
-            assert!(source.status.success());
-            assert_eq!(decoded.stderr.is_empty(), source.stderr.is_empty());
-        } else {
-            assert!(decoded.stderr.is_empty(), "seek {seek}: {}", String::from_utf8_lossy(&decoded.stderr));
+        assert!(decoded.status.success(), "start: {}", String::from_utf8_lossy(&decoded.stderr));
+        assert!(decoded.stderr.is_empty(), "start: {}", String::from_utf8_lossy(&decoded.stderr));
+        let seg = Command::new(&ffmpeg)
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&last_segment_path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(seg.status.success(), "standalone segment: {}", String::from_utf8_lossy(&seg.stderr));
+        if !(open_gop && video_codec == "h264") {
+            assert!(seg.stderr.is_empty(), "standalone segment: {}", String::from_utf8_lossy(&seg.stderr));
         }
     }
     // All decoded video pixels, not merely a parser accepting the boxes.
@@ -597,14 +640,12 @@ async fn hls_case(video_codec: &str, audio_codec: &str, open_gop: bool) {
     let all = hashes(&url, true, None);
     assert!(all.len() >= 280);
     assert_eq!(all, hashes(source_input.to_str().unwrap(), false, None));
-    if open_gop {
+    if open_gop || !hls_input_seek {
         // Start a new decoder directly on the later segment, not on a preceding
         // HLS rendition. Leading pictures must not appear or corrupt its frames.
-        let path = reference.path().join("last-segment.mp4");
-        std::fs::write(&path, last_video).unwrap();
-        let standalone = hashes(path.to_str().unwrap(), false, None);
+        let standalone = hashes(last_segment_path.to_str().unwrap(), false, None);
         assert!(standalone.len() >= 90);
-        assert!(all.ends_with(&standalone), "standalone open-GOP segment differs from source tail");
+        assert!(all.ends_with(&standalone), "standalone segment differs from source tail");
     }
     // Account for the common reordering delay when comparing absolute audio PTS.
     // Player seeks remain relative to playback start, as with an ordinary file.
@@ -614,34 +655,33 @@ async fn hls_case(video_codec: &str, audio_codec: &str, open_gop: bool) {
     let doc = flicks_container::isobmff::open(bytes.as_slice()).unwrap();
     let first_sample = doc.tracks[0].samples.get(0).unwrap();
     let delay = (first_sample.pts - first_sample.dts) as f64 / f64::from(doc.tracks[0].timescale);
-    let sought = hashes(&url, true, Some("8"));
-    assert!(sought.len() >= 90);
-    let source_sought = hashes(source_input.to_str().unwrap(), false, Some("8"));
-    assert!(
-        sought == source_sought,
-        "seek video frames differ: HLS {} source {}, first HLS/source positions {:?}/{:?}",
-        sought.len(),
-        source_sought.len(),
-        all.iter().position(|h| h == &sought[0]),
-        all.iter().position(|h| h == &source_sought[0])
-    );
-    let audio_time = |source: &str, target: f64| {
-        let output = Command::new(&ffprobe)
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "a:0",
-                "-show_entries",
-                "frame=pts_time,nb_samples:stream=sample_rate",
-                "-read_intervals",
-                &format!("{target:.6}%+6"),
-                "-of",
-                "json",
-                source,
-            ])
-            .output()
-            .unwrap();
+    if hls_input_seek {
+        let sought = hashes(&url, true, Some("8"));
+        assert!(sought.len() >= 90);
+        let source_sought = hashes(source_input.to_str().unwrap(), false, Some("8"));
+        assert!(
+            sought == source_sought,
+            "seek video frames differ: HLS {} source {}, first HLS/source positions {:?}/{:?}",
+            sought.len(),
+            source_sought.len(),
+            all.iter().position(|h| h == &sought[0]),
+            all.iter().position(|h| h == &source_sought[0])
+        );
+    }
+    let audio_time = |source: &str, target: f64, seek: bool| {
+        let mut cmd = Command::new(&ffprobe);
+        cmd.args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "frame=pts_time,nb_samples:stream=sample_rate",
+        ]);
+        if seek {
+            cmd.args(["-read_intervals", &format!("{target:.6}%+6")]);
+        }
+        let output = cmd.args(["-of", "json", source]).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
         let rate: f64 = doc["streams"][0]["sample_rate"].as_str().unwrap().parse().unwrap();
@@ -657,8 +697,8 @@ async fn hls_case(video_codec: &str, audio_codec: &str, open_gop: bool) {
         )
     };
     for target in [0.0, 8.0] {
-        let (hls, frame) = audio_time(&url, target + delay);
-        let (source, _) = audio_time(source_input.to_str().unwrap(), target);
+        let (hls, frame) = audio_time(&url, target + delay, hls_input_seek);
+        let (source, _) = audio_time(source_input.to_str().unwrap(), target, true);
         let error = (hls - delay - source).abs();
         eprintln!(
             "HLS_AUDIO {video_codec}/{audio_codec} target={target} error_ms={:.3} frame_ms={:.3}",
