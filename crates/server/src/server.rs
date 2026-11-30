@@ -54,6 +54,9 @@ pub struct State {
     pub name: String,
     pub db: Db,
     pub api: crate::api::Api,
+    pub(crate) uploads: crate::api::upload::Uploads,
+    chunk_buffers: Semaphore,
+    pub tmdb: Option<Arc<flicks_metadata::Tmdb>>,
     /// The port the server listens on, for pairing links.
     pub port: u16,
     pub nonces: auth::Nonces,
@@ -76,6 +79,9 @@ impl State {
             name: machine_name(),
             db,
             api: crate::api::Api::default(),
+            uploads: Default::default(),
+            chunk_buffers: Semaphore::new(8),
+            tmdb: flicks_metadata::Tmdb::from_env().map(Arc::new),
             port,
             nonces: auth::Nonces::default(),
             pairing: tokio::sync::Mutex::new(None),
@@ -269,6 +275,14 @@ where
             Err(code) => status(code),
         };
     }
+    let _chunk = if upload_chunk(&parts) {
+        match state.chunk_buffers.try_acquire() {
+            Ok(permit) => Some(permit),
+            Err(_) => return status(StatusCode::TOO_MANY_REQUESTS),
+        }
+    } else {
+        None
+    };
     match authenticate(state, &parts, body).await {
         Ok((caller, body)) => route(state, &caller, &parts, &body).await,
         Err(code) => status(code),
@@ -355,7 +369,7 @@ pub struct Caller {
 
 /// Checks a signed request, cheapest checks first: one `Authorization` and at most one `Range`
 /// header, the timestamp is fresh, the nonce is new, the key is a P-256 point, the device exists,
-/// then at most 64 KiB of body is read and the signature verified.
+/// then the bounded body is read and its signature verified.
 async fn authenticate<B>(state: &State, parts: &Parts, body: B) -> Result<(Caller, Bytes), StatusCode>
 where
     B: Body<Data = Bytes>,
@@ -408,18 +422,28 @@ fn nonce_status(refusal: auth::NonceRefusal) -> StatusCode {
     }
 }
 
-/// Reads a body of at most [`auth::MAX_BODY`] bytes, sent within [`HANDSHAKE_TIMEOUT`].
+fn upload_chunk(parts: &Parts) -> bool {
+    parts.method == Method::PUT
+        && parts.uri.path().strip_prefix("/admin/uploads/").is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+/// Only upload chunks get the larger body and deadline.
 async fn read_body<B>(parts: &Parts, body: B) -> Result<Bytes, StatusCode>
 where
     B: Body<Data = Bytes>,
     B::Error: Into<BoxError>,
 {
+    let (max, timeout) = if upload_chunk(parts) {
+        (crate::api::upload::UPLOAD_CHUNK_MAX, Duration::from_secs(60))
+    } else {
+        (auth::MAX_BODY, HANDSHAKE_TIMEOUT)
+    };
     let too_large = || StatusCode::PAYLOAD_TOO_LARGE;
     let declared = parts.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-    if declared.is_some_and(|len| len > auth::MAX_BODY as u64) {
+    if declared.is_some_and(|len| len > max as u64) {
         return Err(too_large());
     }
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, Limited::new(body, auth::MAX_BODY).collect()).await {
+    match tokio::time::timeout(timeout, Limited::new(body, max).collect()).await {
         Ok(Ok(collected)) => Ok(collected.to_bytes()),
         Ok(Err(_)) => Err(too_large()),
         Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
@@ -432,7 +456,7 @@ async fn route(state: &State, caller: &Caller, parts: &Parts, body: &Bytes) -> R
         if !caller.admin {
             return status(StatusCode::FORBIDDEN);
         }
-        return match admin(state, &parts.method, admin_path, body).await {
+        return match admin(state, parts, admin_path, body).await {
             Ok(reply) => reply,
             Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR),
         };
@@ -482,8 +506,15 @@ pub struct Pairing {
     pub expires_in: u64,
 }
 
-async fn admin(state: &State, method: &Method, path: &str, body: &[u8]) -> Result<Reply, Error> {
+async fn admin(state: &State, parts: &Parts, path: &str, body: &Bytes) -> Result<Reply, Error> {
     let db = &state.db;
+    let method = &parts.method;
+    if path == "uploads" || path.starts_with("uploads/") {
+        return crate::api::upload::route(state, method, path, parts.uri.query(), body).await;
+    }
+    if path.starts_with("items/") || path == "tmdb/search" {
+        return crate::api::manage::route(state, method, path, parts.uri.query(), body).await;
+    }
     Ok(match (method, path) {
         (&Method::GET, "status") => {
             let [users, devices, folders] = db.call(|conn| db::counts(conn)).await?;
@@ -503,7 +534,16 @@ async fn admin(state: &State, method: &Method, path: &str, body: &[u8]) -> Resul
                 pairing,
             })
         }
-        (&Method::GET, "folders") => json(&db.call(|conn| db::folders(conn)).await?),
+        (&Method::GET, "folders") => json(
+            &db.call(|conn| db::folders(conn))
+                .await?
+                .into_iter()
+                .map(|f| {
+                    let name = Path::new(&f.path).file_name().unwrap_or_default().to_string_lossy();
+                    serde_json::json!({"id":f.id, "path":f.path, "name":name})
+                })
+                .collect::<Vec<_>>(),
+        ),
         (&Method::POST, "folders") => {
             let Some(AddFolder { path }) = parse(body) else {
                 return Ok(status(StatusCode::BAD_REQUEST));

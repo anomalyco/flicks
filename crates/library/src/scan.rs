@@ -164,12 +164,25 @@ impl Scanner {
             }
         }
         let listed: HashSet<&str> = entries.iter().filter(|e| !e.is_dir).filter_map(|e| e.path.to_str()).collect();
-        let gone: Vec<i64> =
-            known.iter().filter(|(path, _)| !listed.contains(path.as_str())).map(|(_, v)| v.0).collect();
-        let tx = conn.transaction()?;
-        catalog::delete_files(&tx, &gone)?;
-        report.removed += u32::try_from(gone.len()).unwrap_or(u32::MAX);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Upload finish and admin deletion also publish to this catalog. A listing collected
+        // before their transaction must not remove a new file or resurrect one just deleted.
+        for (path, (id, _, _)) in known.iter().filter(|(p, _)| !listed.contains(p.as_str())) {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let deleted =
+                tx.execute("DELETE FROM library_files WHERE id=?1 AND path=?2", rusqlite::params![id, path])?;
+            if deleted != 0 {
+                tx.execute("DELETE FROM library_streams WHERE file_id=?1", [id])?;
+                report.removed += 1;
+            }
+        }
         for (path, mtime_ns, p, parsed) in &probed {
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == p.size) {
+                complete = false;
+                continue;
+            }
             catalog::upsert(&tx, &NewFile { path, dir, root: &root_s, mtime_ns: *mtime_ns, probed: p, parsed }, now)?;
             if known.contains_key(*path) {
                 report.updated += 1;

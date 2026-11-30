@@ -2870,3 +2870,333 @@ async fn cors_preflight_and_headers_cover_errors_and_unsigned_assets() {
         }
     }
 }
+
+async fn admin_http(client: &Connection, method: Method, path: &str, body: &[u8]) -> (StatusCode, serde_json::Value) {
+    let auth = sign(&client.key, &client.server_key, method.as_str(), path, b"", body, flicks_server::unix_now());
+    let reply =
+        net::send(&client.addr, client.tls.clone(), signed_request(method, path, &auth, None, body)).await.unwrap();
+    let value =
+        if reply.body.is_empty() { serde_json::Value::Null } else { serde_json::from_slice(&reply.body).unwrap() };
+    (reply.status, value)
+}
+
+#[tokio::test]
+async fn signed_upload_is_contiguous_organized_and_immediately_visible() {
+    use serde_json::{Value, json};
+    let server = start("chunked-upload").await;
+    let media = tempfile::tempdir().unwrap();
+    let folder: Folder = server
+        .root
+        .call(Method::POST, "/admin/folders", Some(&AddFolder { path: media.path().to_string_lossy().into_owned() }))
+        .await
+        .unwrap();
+    let folders: Value = server.root.call(Method::GET, "/admin/folders", None::<&()>).await.unwrap();
+    assert_eq!(folders[0]["name"], media.path().file_name().unwrap().to_str().unwrap());
+    let admin = pair_device(&server, server.addr, pinned(&server.state), "librarian", true).await;
+    let viewer = pair_device(&server, server.addr, pinned(&server.state), "viewer", false).await;
+    let chunk = 4 * 1024 * 1024;
+    let mut bytes = catalog_mp4();
+    // A valid top-level MP4 free box; crosses the signed 4 MiB boundary.
+    bytes.extend_from_slice(&((chunk + 8) as u32).to_be_bytes());
+    bytes.extend_from_slice(b"free");
+    bytes.resize(bytes.len() + chunk, 0);
+    let request = json!({"folder_id":folder.id,"filename":"Original (2012).mp4","size":bytes.len(),
+        "media_type":"tv","title":"Show","season":2,"episode":3,"category":"Anime","tags":["dub","sub"]});
+    let (status, new) = admin_http(&admin, Method::POST, "/admin/uploads", request.to_string().as_bytes()).await;
+    assert_eq!((status, &new["chunk_size"]), (StatusCode::OK, &json!(chunk)), "{new}");
+    assert_eq!(new["parsed"], json!({"title":"Show","year":2012,"season":2,"episode":3,"media_type":"tv"}));
+    let relative = "TV/Show/Season 02/Original (2012).mp4";
+    assert_eq!(new["target_relpath"], relative);
+    let target = media.path().join(relative);
+    // Another writer won the original name. Neither the file nor its contents may be replaced.
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, b"original").unwrap();
+    let path = format!("/admin/uploads/{}", new["upload_id"].as_str().unwrap());
+    let put = format!("{path}?offset=0");
+    let finish = format!("{path}/finish");
+    for (method, path) in [
+        (Method::PUT, put.as_str()),
+        (Method::DELETE, &path),
+        (Method::POST, &finish),
+        (Method::PATCH, "/admin/items/1"),
+        (Method::GET, "/admin/tmdb/search?q=test"),
+    ] {
+        assert_eq!(admin_http(&viewer, method, path, b"").await.0, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(admin_http(&admin, Method::POST, &finish, b"").await.0, StatusCode::BAD_REQUEST);
+    let wrong = sign(&admin.key, &admin.server_key, "PUT", &put, b"", b"different bytes", flicks_server::unix_now());
+    let response =
+        https(server.addr, admin.tls.clone(), signed_request(Method::PUT, &put, &wrong, None, &bytes[..chunk]))
+            .await
+            .unwrap();
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(admin_http(&admin, Method::PUT, &put, &bytes[..chunk + 1]).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        admin_http(&admin, Method::POST, "/admin/uploads", &bytes[..65_537]).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let (status, first) = admin_http(&admin, Method::PUT, &put, &bytes[..chunk]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first, json!({"received":chunk,"size":bytes.len(),"upload_id":new["upload_id"]}));
+    assert_eq!(
+        admin_http(&admin, Method::PUT, &put, b"x").await,
+        (StatusCode::CONFLICT, json!({"expected_offset":chunk}))
+    );
+    let put = format!("{path}?offset={chunk}");
+    assert_eq!(admin_http(&admin, Method::PUT, &put, &bytes[chunk - 1..]).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(admin_http(&admin, Method::PUT, &put, &bytes[chunk..]).await.1["received"], bytes.len());
+    let (status, done) = admin_http(&admin, Method::POST, &finish, b"").await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let item = &done["item"];
+    for field in ["title", "season", "episode", "media_type", "category", "tags"] {
+        assert_eq!(item[field], request[field], "{field}")
+    }
+    assert_eq!(item["folder_id"], folder.id);
+    assert_eq!(item["manual_override"], true);
+    assert_eq!(item["video_codec"], "h264");
+    let items: Value = viewer.call(Method::GET, "/items", None::<&()>).await.unwrap();
+    assert_eq!(&items[0]["item"], item);
+    assert_eq!(std::fs::read(&target).unwrap(), b"original");
+    let stored = target.with_file_name("Original (2012) (2).mp4");
+    assert_eq!(std::fs::read(&stored).unwrap(), bytes);
+    assert_eq!(
+        admin_http(&admin, Method::DELETE, &format!("/admin/items/{}?delete_file=true", item["id"]), b"").await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(!stored.exists());
+}
+
+#[tokio::test]
+async fn upload_rejects_invalid_names_sizes_and_symlinks_and_releases_slots() {
+    use serde_json::json;
+    let server = start("upload-validation").await;
+    let media = tempfile::tempdir().unwrap();
+    let folder: Folder = server
+        .root
+        .call(Method::POST, "/admin/folders", Some(&AddFolder { path: media.path().to_string_lossy().into_owned() }))
+        .await
+        .unwrap();
+    let admin = &server.root;
+    let mut request = json!({"folder_id":folder.id,"filename":"Movie (2009).mp4","size":200_u64<<30});
+    for bad in
+        ["../a.mp4", "d/a.mp4", "d\\a.mp4", "a..b.mp4", ".secret.mp4", "a\0b.mp4", "film.exe", "C:x.mp4", "con.mp4"]
+    {
+        request["filename"] = json!(bad);
+        assert_eq!(
+            admin_http(admin, Method::POST, "/admin/uploads", request.to_string().as_bytes()).await.0,
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+    request["filename"] = json!("Movie (2009).mp4");
+    for bad in [0, (200_u64 << 30) + 1] {
+        request["size"] = json!(bad);
+        assert_eq!(
+            admin_http(admin, Method::POST, "/admin/uploads", request.to_string().as_bytes()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let bytes = catalog_mp4();
+    request["size"] = json!(bytes.len());
+    request["folder_id"] = json!(99);
+    assert_eq!(
+        admin_http(admin, Method::POST, "/admin/uploads", request.to_string().as_bytes()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    request["folder_id"] = json!(folder.id);
+    let mut paths = Vec::new();
+    for _ in 0..8 {
+        let (s, v) = admin_http(admin, Method::POST, "/admin/uploads", request.to_string().as_bytes()).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["target_relpath"], "Movies/Movie (2009)/Movie (2009).mp4");
+        paths.push(format!("/admin/uploads/{}", v["upload_id"].as_str().unwrap()));
+    }
+    assert_eq!(
+        admin_http(admin, Method::POST, "/admin/uploads", request.to_string().as_bytes()).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), media.path().join("Movies")).unwrap();
+        let path = &paths[0];
+        assert_eq!(admin_http(admin, Method::PUT, &format!("{path}?offset=0"), &bytes).await.0, StatusCode::OK);
+        assert_eq!(admin_http(admin, Method::POST, &format!("{path}/finish"), b"").await.0, StatusCode::FORBIDDEN);
+        assert!(outside.path().read_dir().unwrap().next().is_none());
+    }
+    for path in paths {
+        assert_eq!(admin_http(admin, Method::DELETE, &path, b"").await.0, StatusCode::NO_CONTENT);
+        assert_eq!(admin_http(admin, Method::PUT, &format!("{path}?offset=0"), b"x").await.0, StatusCode::NOT_FOUND);
+    }
+    assert!(!media.path().read_dir().unwrap().flatten().any(|e| e.path().extension() == Some("part".as_ref())));
+}
+
+async fn signed_json(
+    state: &State,
+    method: Method,
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    use http_body_util::BodyExt;
+    let bytes = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() };
+    let auth = sign(&state.key, &state.public, method.as_str(), path, b"", &bytes, flicks_server::unix_now());
+    let reply = server::handle(state, signed_request(method, path, &auth, None, &bytes)).await;
+    let status = reply.status();
+    let data = reply.collect().await.unwrap().to_bytes();
+    (status, if data.is_empty() { serde_json::Value::Null } else { serde_json::from_slice(&data).unwrap() })
+}
+
+#[tokio::test]
+async fn fix_match_caches_artwork_and_edits_survive_a_real_rescan() {
+    use flicks_metadata::Tmdb;
+    use serde_json::{Value, json};
+    let data = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut state = State::open(data.path(), 0).unwrap();
+    flicks_server::api::migrate(&state).await.unwrap();
+    state.tmdb = None;
+    assert_eq!(
+        signed_json(&state, Method::GET, "/admin/tmdb/search?q=a", Value::Null).await,
+        (StatusCode::SERVICE_UNAVAILABLE, json!({"error":"FLICKS_TMDB_KEY is not set on this server"}))
+    );
+    let tv = json!({"id":27,"name":"Correct Show","first_air_date":"2021-02-03","overview":"Series overview",
+        "poster_path":"/poster.jpg","backdrop_path":"/back.jpg","images":{"logos":[{"file_path":"/logo.png"}]}});
+    state.tmdb = Some(Arc::new(Tmdb::new("test", move |url| {
+        let data = if url.contains("/search/tv?") {
+            assert!(url.contains("query=Show%20%26%20Name") && url.contains("first_air_date_year=2021"));
+            json!({"results":[tv]}).to_string().into_bytes()
+        } else if url.contains("/search/movie?") {
+            json!({"results":[]}).to_string().into_bytes()
+        } else if url.contains("/tv/27/season/3/episode/5?") {
+            json!({"name":"Pilot","overview":"Episode plot","still_path":"/still.jpg"}).to_string().into_bytes()
+        } else if url.contains("/tv/27?") {
+            tv.to_string().into_bytes()
+        } else if url.ends_with(".jpg") {
+            vec![0xff, 0xd8, 0xff, 1]
+        } else if url.ends_with(".png") {
+            b"\x89PNG\r\n\x1a\n".to_vec()
+        } else {
+            return Err(flicks_metadata::Error::NotFound);
+        };
+        Ok(data)
+    })));
+    let (s, results) =
+        signed_json(&state, Method::GET, "/admin/tmdb/search?q=Show+%26+Name&media=tv&year=2021", Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        results["results"][0],
+        json!({"tmdb_id":27,"media":"tv","title":"Correct Show","year":2021,"overview":"Series overview",
+        "poster_url":"https://image.tmdb.org/t/p/w342/poster.jpg","backdrop_url":"https://image.tmdb.org/t/p/w780/back.jpg"})
+    );
+    let (_, folder) = signed_json(&state, Method::POST, "/admin/folders", json!({"path":root.path()})).await;
+    let path = root.path().join("Wrong (2010).mp4");
+    let mut bytes = catalog_mp4();
+    std::fs::write(&path, &bytes).unwrap();
+    let mut conn = rusqlite::Connection::open(data.path().join(flicks_server::DB_FILE)).unwrap();
+    let scanner = flicks_library::Scanner::new(None, data.path().join("artwork"));
+    assert_eq!(scanner.scan(&mut conn, root.path()).unwrap().added, 1);
+    let (s, edited) = signed_json(
+        &state,
+        Method::PATCH,
+        "/admin/items/1",
+        json!({"tmdb_id":27,"tmdb_media":"tv","season":3,"episode":5,
+        "category":"Anime","tags":["Subtitled","HD"]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{edited}");
+    let item = &edited["item"];
+    for (f, v) in [
+        ("title", "Correct Show"),
+        ("overview", "Series overview"),
+        ("poster", "w342-poster.jpg"),
+        ("backdrop", "w780-back.jpg"),
+        ("logo", "logo-w500-logo.png"),
+        ("still", "w780-still.jpg"),
+        ("episode_title", "Pilot"),
+        ("episode_overview", "Episode plot"),
+        ("category", "Anime"),
+        ("media_type", "tv"),
+    ] {
+        assert_eq!(item[f], v, "{f}");
+    }
+    for file in ["w342-poster.jpg", "w780-back.jpg", "w1280-back.jpg", "logo-w500-logo.png", "w780-still.jpg"] {
+        assert!(data.path().join("artwork").join(file).is_file(), "{file}");
+    }
+    assert_eq!(item["tags"], json!(["Subtitled", "HD"]));
+    assert_eq!(item["tmdb_id"], 27);
+    assert_eq!(item["folder_id"], folder["id"]);
+    assert_eq!(item["manual_override"], true);
+    bytes.extend_from_slice(b"\0\0\0\x08free");
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(scanner.scan(&mut conn, root.path()).unwrap().updated, 1);
+    let (_, listed) = signed_json(&state, Method::GET, "/items", Value::Null).await;
+    for (k, v) in item.as_object().unwrap() {
+        if k != "oshash" && k != "size" {
+            assert_eq!(&listed[0]["item"][k], v, "{k}")
+        }
+    }
+    let (s, edited) = signed_json(
+        &state,
+        Method::PATCH,
+        "/admin/items/1",
+        json!({"title":"Edited","year":null,"category":null,"tags":[]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let item = &edited["item"];
+    assert_eq!(item["title"], "Edited");
+    assert!(item["year"].is_null() && item["category"].is_null());
+    assert_eq!(item["tags"], json!([]));
+    assert_eq!(item["season"], 3);
+    let (s, reset) = signed_json(&state, Method::PATCH, "/admin/items/1", json!({"reset_override":true})).await;
+    assert_eq!(s, StatusCode::OK, "{reset}");
+    assert_eq!(reset["item"]["title"], "Wrong");
+    assert_eq!(reset["item"]["year"], 2010);
+    assert_eq!(reset["item"]["manual_override"], false);
+    assert!(reset["item"]["tmdb_id"].is_null() && reset["item"]["still"].is_null());
+    assert_eq!(signed_json(&state, Method::DELETE, "/admin/items/1", Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert!(path.is_file());
+    assert_eq!(signed_json(&state, Method::GET, "/items", Value::Null).await.1, json!([]));
+    assert_eq!(
+        signed_json(&state, Method::PATCH, "/admin/items/1", json!({"category":"Movies"})).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn server_reclaims_only_its_abandoned_parts_and_expires_idle_uploads() {
+    use serde_json::json;
+    let data = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let state = Arc::new(State::open(data.path(), 0).unwrap());
+    let (_, folder) = signed_json(&state, Method::POST, "/admin/folders", json!({"path":root.path()})).await;
+    let token = keys::encode(&[2; 16]);
+    let mine = root.path().join(format!(".flicks-upload-{}.{token}.part", keys::encode(&state.public)));
+    let other = root.path().join(format!(".flicks-upload-other.{token}.part"));
+    std::fs::write(&mine, b"incomplete").unwrap();
+    std::fs::write(&other, b"different server").unwrap();
+    flicks_server::api::start(&state).await.unwrap();
+    assert!(!mine.exists() && other.exists());
+    let (s, new) = signed_json(
+        &state,
+        Method::POST,
+        "/admin/uploads",
+        json!({"folder_id":folder["id"],"filename":"trip.avi","size":123,
+        "media_type":"other"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(new["target_relpath"], "Uploads/trip.avi");
+    let id = new["upload_id"].as_str().unwrap();
+    let part = root.path().join(format!(".flicks-upload-{id}.part"));
+    flicks_server::api::start(&state).await.unwrap();
+    assert!(part.is_file(), "starting the workers again preserves active uploads");
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(31 * 60)).await;
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while part.exists() {
+        assert!(std::time::Instant::now() < limit, "idle file must expire without another HTTP request");
+        tokio::task::yield_now().await;
+    }
+    assert!(other.exists());
+}

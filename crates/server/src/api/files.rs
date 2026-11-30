@@ -214,6 +214,7 @@ pub(super) async fn play(state: &State, user: Option<i64>, id: i64) -> Result<Re
         .call(move |conn| {
             let Some(item) = visible_item(conn, id)? else { return Ok(None) };
             Ok(Some((
+                super::folder_id(conn, &item)?,
                 item,
                 streams(conn, id)?,
                 flicks_library::keyframes(conn, id).map_err(library_error)?,
@@ -221,7 +222,7 @@ pub(super) async fn play(state: &State, user: Option<i64>, id: i64) -> Result<Re
             )))
         })
         .await?;
-    let Some((item, streams, keys, progress)) = facts else { return Ok(status(StatusCode::NOT_FOUND)) };
+    let Some((folder_id, item, streams, keys, progress)) = facts else { return Ok(status(StatusCode::NOT_FOUND)) };
     let opened = tokio::task::spawn_blocking(move || {
         let mut file = open(&item.root, &item.path)?;
         let size = file.metadata()?.len();
@@ -242,7 +243,7 @@ pub(super) async fn play(state: &State, user: Option<i64>, id: i64) -> Result<Re
     let offset = resume.map_or(0, |k| k.offset);
     let media = (size > 0).then(|| Range { start: offset, end: offset.saturating_add(1024 * 1024 - 1).min(size - 1) });
     let keys: Vec<_> = keys.iter().map(|k| json!({"time_ms": k.time_ms, "offset": k.offset})).collect();
-    Ok(json(&json!({"item": item_json(&item), "streams": streams, "keyframes": keys,
+    Ok(json(&json!({"item": item_json(&item, folder_id), "streams": streams, "keyframes": keys,
         "progress": progress, "url": format!("/files/{id}"),
         "ranges": {"header": header, "media": media}, "resume_ms": position})))
 }
