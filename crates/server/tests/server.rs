@@ -2830,3 +2830,43 @@ async fn transcode_ladder_avplayer() {
         }
     }
 }
+
+#[tokio::test]
+async fn cors_preflight_and_headers_cover_errors_and_unsigned_assets() {
+    use hyper::header::*;
+    let data = tempfile::tempdir().unwrap();
+    let mut state = State::open(data.path(), 0).unwrap();
+    let reply = server::handle(
+        &state,
+        Request::builder().method(Method::OPTIONS).uri("/any/path").body(Full::new(Bytes::new())).unwrap(),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+    let h = reply.headers();
+    assert_eq!(h[ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+    assert_eq!(h[ACCESS_CONTROL_ALLOW_METHODS], "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    assert_eq!(h[ACCESS_CONTROL_ALLOW_HEADERS], "Authorization, Content-Type, Range");
+    assert_eq!(h[ACCESS_CONTROL_MAX_AGE], "86400");
+    let web = tempfile::tempdir().unwrap();
+    std::fs::write(web.path().join("index.html"), "ok").unwrap();
+    state.web = Some(flicks_server::web::check(web.path(), data.path()).unwrap());
+    for (path, status) in
+        [("/", StatusCode::OK), ("/admin/items/1", StatusCode::UNAUTHORIZED), ("/info", StatusCode::BAD_REQUEST)]
+    {
+        let reply = server::handle(&state, get(path)).await;
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        assert_eq!(reply.headers()[ACCESS_CONTROL_EXPOSE_HEADERS], "Content-Range, Content-Length, Accept-Ranges");
+        assert!(!reply.headers().contains_key(ACCESS_CONTROL_ALLOW_CREDENTIALS));
+        if path == "/" {
+            let policy = reply.headers()[CONTENT_SECURITY_POLICY].to_str().unwrap();
+            for directive in [
+                "connect-src 'self' https: http:",
+                "img-src 'self' blob: data: https: http:",
+                "media-src 'self' blob: https: http:",
+            ] {
+                assert!(policy.contains(directive));
+            }
+        }
+    }
+}

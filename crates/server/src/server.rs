@@ -211,6 +211,31 @@ where
     B: Body<Data = Bytes>,
     B::Error: Into<BoxError>,
 {
+    use hyper::header::*;
+    let mut reply = if request.method() == Method::OPTIONS {
+        let mut reply = status(StatusCode::NO_CONTENT);
+        let headers = reply.headers_mut();
+        headers
+            .insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"));
+        headers.insert(ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Authorization, Content-Type, Range"));
+        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+        reply
+    } else {
+        dispatch(state, request).await
+    };
+    reply.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    reply.headers_mut().insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("Content-Range, Content-Length, Accept-Ranges"),
+    );
+    reply
+}
+
+async fn dispatch<B>(state: &State, request: Request<B>) -> Reply
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<BoxError>,
+{
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
     if let Some(mut reply) = crate::api::hls::signed_url(state, &parts).await {
