@@ -25,8 +25,19 @@ objc2-core-video = { version = "0.3.2", features = ["objc2-io-surface"] }
 objc2-video-toolbox = "0.3.2"
 objc2-io-surface = "0.3.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 flicks-testkit = { path = "../testkit" }
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+] }
 windows-sys = { version = "0.61.2", features = ["Win32_Security_Authorization", "Win32_System_Threading", "Win32_Storage_FileSystem"] }

@@ -1,6 +1,6 @@
 //! One bounded, independently decodable segment. VideoToolbox scales/color-matches
 //! directly from the source IOSurface to the compression session's own NV12 pool.
-use crate::{Error, Result, ffi::check};
+use crate::{EncodedVideo, Error, Result, VideoSample, ffi::check};
 use objc2_core_foundation::{CFArray, CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
     CMSampleBuffer, CMTime, CMTimeFlags, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, kCMTimeInvalid,
@@ -19,20 +19,6 @@ use std::{
 
 const MAX_FRAMES: usize = 2048;
 const MAX_BYTES: usize = 64 << 20;
-
-pub struct VideoSample {
-    pub pts_us: i64,
-    /// H.264 access unit, four-byte big-endian NAL lengths (not Annex B).
-    pub data: Vec<u8>,
-    pub idr: bool,
-}
-
-#[derive(Default)]
-pub struct EncodedVideo {
-    /// Exact AVCDecoderConfigurationRecord supplied by the compressor.
-    pub avcc: Vec<u8>,
-    pub samples: Vec<VideoSample>,
-}
 
 #[derive(Default)]
 struct Output {

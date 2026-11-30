@@ -1,10 +1,13 @@
 //! Configuration validation uses the same SPS parsers as software decode.
 use crate::{Codec, ColorInfo, Error, FrameInfo, PixelFormat, Result};
+#[cfg(any(target_os = "macos", test))]
+use flicks_container::bitstream::{BitReader, length_prefixed_nals};
 use flicks_container::{
-    bitstream::{BitReader, length_prefixed_nals, unescape_rbsp},
+    bitstream::unescape_rbsp,
     isobmff::{AvcConfig, HevcConfig},
 };
 
+#[allow(dead_code)]
 pub(crate) struct StreamInfo {
     pub codec: Codec,
     pub length_size: usize,
@@ -164,6 +167,7 @@ impl StreamInfo {
 
     /// An open GOP starts with non-IDR I slices, not nal_unit_type 5. Check every
     /// slice so a P/B picture is still rejected as the first picture of a run.
+    #[cfg(any(target_os = "macos", test))]
     pub fn h264_intra(&self, data: &[u8]) -> Result<bool> {
         let invalid = || Error::InvalidData("invalid H.264 slice header");
         let nals = length_prefixed_nals(data, self.length_size).map_err(|_| invalid())?;
@@ -182,6 +186,7 @@ impl StreamInfo {
         Ok(intra)
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub fn validate_sample(&self, data: &[u8]) -> Result<Vec<u8>> {
         if data.is_empty() || data.len() > 16 * 1024 * 1024 {
             return Err(Error::InvalidData("empty or oversized access unit"));
@@ -214,6 +219,7 @@ impl StreamInfo {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn trim_zeros(n: &[u8]) -> &[u8] {
     n.get(..n.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)).unwrap_or_default()
 }
