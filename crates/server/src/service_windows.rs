@@ -18,11 +18,11 @@ use crate::Error;
 /// The task's name.
 const TASK: &str = "Flicks Server";
 
-pub(super) fn install(exe: &Path) -> Result<(), Error> {
+pub(super) fn install(exe: &Path, args: &super::ServeArgs) -> Result<(), Error> {
     let user = user_name()?;
     // schtasks reads UTF-16 task files reliably; the BOM tells it so.
     let mut file = vec![0xFF, 0xFE];
-    for unit in task_xml(&user, exe).encode_utf16() {
+    for unit in task_xml(&user, exe, args).encode_utf16() {
         file.extend_from_slice(&unit.to_le_bytes());
     }
     let dir = crate::data_dir()?;
@@ -90,8 +90,16 @@ fn schtasks(args: &[&str]) -> Result<(), Error> {
     ))))
 }
 
-fn task_xml(user: &str, exe: &Path) -> String {
-    let (user, exe) = (super::xml(user), super::xml(&exe.to_string_lossy()));
+fn win_args(args: &super::ServeArgs) -> String {
+    args.argv()
+        .into_iter()
+        .map(|a| if a.contains([' ', '\t', '"']) { format!("\"{}\"", a.replace('"', "\\\"")) } else { a })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn task_xml(user: &str, exe: &Path, args: &super::ServeArgs) -> String {
+    let (user, exe, argv) = (super::xml(user), super::xml(&exe.to_string_lossy()), super::xml(&win_args(args)));
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -124,7 +132,7 @@ fn task_xml(user: &str, exe: &Path) -> String {
   <Actions Context="Author">
     <Exec>
       <Command>"{exe}"</Command>
-      <Arguments>serve</Arguments>
+      <Arguments>{argv}</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -138,7 +146,11 @@ mod tests {
 
     #[test]
     fn task_runs_serve_for_the_user_at_boot_and_repeats() {
-        let xml = task_xml("PC\\Ana & Co", Path::new("C:\\Program Files\\Flicks\\flicks.exe"));
+        let xml = task_xml(
+            "PC\\Ana & Co",
+            Path::new("C:\\Program Files\\Flicks\\flicks.exe"),
+            &super::super::ServeArgs { name: None, web: None },
+        );
         assert!(xml.contains("<UserId>PC\\Ana &amp; Co</UserId>"), "{xml}");
         assert!(xml.contains("<Command>\"C:\\Program Files\\Flicks\\flicks.exe\"</Command>"), "{xml}");
         assert!(xml.contains("<Arguments>serve</Arguments>"), "{xml}");

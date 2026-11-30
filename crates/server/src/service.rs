@@ -23,15 +23,45 @@ pub enum Command {
 #[derive(Debug, clap::Subcommand)]
 pub enum ServiceCommand {
     /// Install the launchd agent, systemd user service or Scheduled Task and start it now.
-    Install,
+    Install {
+        /// What devices call this server (default: this machine's name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Serve the web app at `/` from this folder (built by apps/web/build.sh).
+        #[arg(long, value_name = "DIR")]
+        web: Option<PathBuf>,
+    },
     /// Stop the service and remove it.
     Uninstall,
+}
+
+pub(super) struct ServeArgs {
+    pub name: Option<String>,
+    pub web: Option<PathBuf>,
+}
+
+impl ServeArgs {
+    fn argv(&self) -> Vec<String> {
+        let mut out = vec!["serve".to_string()];
+        if let Some(name) = &self.name {
+            out.push("--name".to_string());
+            out.push(name.clone());
+        }
+        if let Some(web) = &self.web {
+            out.push("--web".to_string());
+            out.push(web.to_string_lossy().into_owned());
+        }
+        out
+    }
 }
 
 pub async fn run(command: Command) -> Result<(), Error> {
     if cfg!(windows) {
         return match command {
-            Command::Service(ServiceCommand::Install) => windows::install(&std::env::current_exe()?),
+            Command::Service(ServiceCommand::Install { name, web }) => {
+                let web = resolve_web(web)?;
+                windows::install(&std::env::current_exe()?, &ServeArgs { name, web })
+            }
             Command::Service(ServiceCommand::Uninstall) => windows::uninstall(),
         };
     }
@@ -41,15 +71,30 @@ pub async fn run(command: Command) -> Result<(), Error> {
     }
     let home = crate::home_dir().ok_or(Error::NoHome)?;
     match (command, linux) {
-        (Command::Service(ServiceCommand::Install), false) => install(&home, LABEL, &std::env::current_exe()?),
+        (Command::Service(ServiceCommand::Install { name, web }), false) => {
+            let web = resolve_web(web)?;
+            install(&home, LABEL, &std::env::current_exe()?, &ServeArgs { name, web })
+        }
         (Command::Service(ServiceCommand::Uninstall), false) => uninstall(&home, LABEL),
-        (Command::Service(ServiceCommand::Install), true) => {
-            install_systemd(&unit_path(&home, config_home().as_deref()), &std::env::current_exe()?)
+        (Command::Service(ServiceCommand::Install { name, web }), true) => {
+            let web = resolve_web(web)?;
+            install_systemd(
+                &unit_path(&home, config_home().as_deref()),
+                &std::env::current_exe()?,
+                &ServeArgs { name, web },
+            )
         }
         (Command::Service(ServiceCommand::Uninstall), true) => {
             uninstall_systemd(&unit_path(&home, config_home().as_deref()))
         }
     }
+}
+
+fn resolve_web(web: Option<PathBuf>) -> Result<Option<PathBuf>, Error> {
+    let Some(dir) = web else { return Ok(None) };
+    let dir = std::fs::canonicalize(&dir)?;
+    crate::web::check(&dir, &crate::data_dir()?)?;
+    Ok(Some(dir))
 }
 
 /// `$XDG_CONFIG_HOME`, if set to an absolute path (the spec says to ignore a relative one).
@@ -65,11 +110,11 @@ fn unit_path(home: &Path, config_home: Option<&Path>) -> PathBuf {
     config_home.map_or_else(|| home.join(".config"), Path::to_path_buf).join("systemd/user").join(UNIT)
 }
 
-fn install_systemd(unit: &Path, exe: &Path) -> Result<(), Error> {
+fn install_systemd(unit: &Path, exe: &Path, args: &ServeArgs) -> Result<(), Error> {
     if let Some(dir) = unit.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(unit, unit_file(exe))?;
+    std::fs::write(unit, unit_file(exe, args))?;
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", UNIT])?;
     // Restart rather than `enable --now`, so a reinstall (an update, or a moved binary) takes effect.
@@ -124,11 +169,23 @@ fn user_name() -> Result<String, Error> {
     Ok(name.to_owned())
 }
 
-fn unit_file(exe: &Path) -> String {
-    // Quoted, with the characters systemd expands in a command line escaped.
-    let exe = exe.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$");
+fn systemd_quote(text: &str) -> String {
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$");
+    format!("\"{escaped}\"")
+}
+
+fn unit_file(exe: &Path, args: &ServeArgs) -> String {
+    let mut cmd = systemd_quote(&exe.to_string_lossy());
+    for arg in args.argv() {
+        cmd.push(' ');
+        if arg == "serve" || arg.starts_with("--") {
+            cmd.push_str(&arg);
+        } else {
+            cmd.push_str(&systemd_quote(&arg));
+        }
+    }
     format!(
-        "[Unit]\nDescription=Flicks media server\n\n[Service]\nExecStart=\"{exe}\" serve\nRestart=on-failure\nRestartSec=2\n\n\
+        "[Unit]\nDescription=Flicks media server\n\n[Service]\nExecStart={cmd}\nRestart=on-failure\nRestartSec=2\n\n\
          [Install]\nWantedBy=default.target\n"
     )
 }
@@ -141,7 +198,7 @@ fn log_path(home: &Path) -> PathBuf {
     home.join("Library/Logs/flicks.log")
 }
 
-fn install(home: &Path, label: &str, exe: &Path) -> Result<(), Error> {
+fn install(home: &Path, label: &str, exe: &Path, args: &ServeArgs) -> Result<(), Error> {
     let plist = plist_path(home, label);
     let log = log_path(home);
     for file in [&plist, &log] {
@@ -151,7 +208,7 @@ fn install(home: &Path, label: &str, exe: &Path) -> Result<(), Error> {
     }
     // Replace a loaded agent (an update, or a moved binary) instead of failing on it.
     bootout(label)?;
-    std::fs::write(&plist, plist_xml(label, exe, &log))?;
+    std::fs::write(&plist, plist_xml(label, exe, args, &log))?;
     launchctl(&["bootstrap", &domain()?, &plist.to_string_lossy()])?;
     println!("Installed {}. `flicks serve` now runs at login; its log is {}.", plist.display(), log.display());
     println!("Restart it with: launchctl kickstart -k {}/{label}", domain()?);
@@ -204,8 +261,12 @@ fn domain() -> Result<String, Error> {
     Ok(format!("gui/{uid}"))
 }
 
-fn plist_xml(label: &str, exe: &Path, log: &Path) -> String {
+fn plist_xml(label: &str, exe: &Path, args: &ServeArgs, log: &Path) -> String {
     let (label, exe, log) = (xml(label), xml(&exe.to_string_lossy()), xml(&log.to_string_lossy()));
+    let mut program = format!("        <string>{exe}</string>");
+    for arg in args.argv() {
+        program.push_str(&format!("\n        <string>{}</string>", xml(&arg)));
+    }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -215,8 +276,7 @@ fn plist_xml(label: &str, exe: &Path, log: &Path) -> String {
     <string>{label}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{exe}</string>
-        <string>serve</string>
+{program}
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -250,7 +310,7 @@ mod systemd_tests {
 
     #[test]
     fn unit_restarts_after_a_pause() {
-        let unit = unit_file(Path::new("/opt/flicks 1/50%/flicks"));
+        let unit = unit_file(Path::new("/opt/flicks 1/50%/flicks"), &ServeArgs { name: None, web: None });
         assert!(unit.contains("ExecStart=\"/opt/flicks 1/50%%/flicks\" serve\n"), "{unit}");
         assert!(unit.contains("Restart=on-failure\nRestartSec=2\n"), "{unit}");
     }
@@ -289,7 +349,8 @@ mod tests {
         std::fs::write(&exe, format!("#!/bin/sh\necho \"$1\" >> '{}'\nexec sleep 600\n", starts.display())).unwrap();
         std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
-        install(&home, &label, &exe).unwrap();
+        let none = ServeArgs { name: None, web: None };
+        install(&home, &label, &exe, &none).unwrap();
         wait_for("the first start", || lines(&starts) == 1);
         assert_eq!(std::fs::read_to_string(&starts).unwrap(), "serve\n");
 
@@ -298,7 +359,7 @@ mod tests {
         wait_for("the restart", || lines(&starts) == 2);
 
         // Installing again replaces the loaded agent.
-        install(&home, &label, &exe).unwrap();
+        install(&home, &label, &exe, &none).unwrap();
         wait_for("the reinstall start", || lines(&starts) == 3);
 
         uninstall(&home, &label).unwrap();
