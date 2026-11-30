@@ -144,8 +144,19 @@ pub struct Entry {
 }
 
 /// An item: one file (docs/architecture.md, "Catalog API").
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Item {
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub manual_override: bool,
+    #[serde(default)]
+    pub media_type: String,
+    #[serde(default)]
+    pub folder_id: Option<i64>,
+
     pub id: i64,
     pub title: String,
     pub year: Option<u16>,

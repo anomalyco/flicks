@@ -97,6 +97,23 @@ pub fn migrate(conn: &Connection) -> Result<(), Error> {
         )?;
         tx.commit()?;
     }
+    let tx = conn.unchecked_transaction()?;
+    for (column, definition) in [
+        ("category", "TEXT"),
+        ("tags", "TEXT DEFAULT '[]'"),
+        ("manual_override", "INTEGER NOT NULL DEFAULT 0"),
+        ("media_type", "TEXT"),
+    ] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('library_files') WHERE name=?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(&format!("ALTER TABLE library_files ADD COLUMN {column} {definition}"))?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -166,14 +183,20 @@ pub struct Item {
     /// An episode's own name and synopsis.
     pub episode_title: Option<String>,
     pub episode_overview: Option<String>,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub manual_override: bool,
+    pub media_type: String,
     pub added_at: i64,
 }
 
-const ITEM: &str = "id, path, root, size, oshash, container, duration_ms, video_codec, width, height, hdr, \
-    COALESCE(tmdb_title, title), COALESCE(tmdb_year, year), season, episode, episode_end, edition, \
-    tmdb_id, tmdb_media, poster, backdrop, added_at, still, overview, logo, episode_title, episode_overview";
+/// Projection for item_row; the library_files table is aliased as f.
+pub const ITEM_COLUMNS: &str = "f.id, f.path, f.root, f.size, f.oshash, f.container, f.duration_ms, f.video_codec, f.width, f.height, f.hdr,
+    COALESCE(f.tmdb_title, f.title), COALESCE(f.tmdb_year, f.year), f.season, f.episode, f.episode_end, f.edition,
+    f.tmdb_id, f.tmdb_media, f.poster, f.backdrop, f.added_at, f.still, f.overview, f.logo, f.episode_title, f.episode_overview,
+    f.category, f.tags, f.manual_override, COALESCE(f.media_type, f.tmdb_media, CASE WHEN f.season IS NOT NULL OR f.episode IS NOT NULL THEN 'tv' ELSE 'movie' END)";
 
-fn item_row(r: &Row) -> rusqlite::Result<Item> {
+pub fn item_row(r: &Row) -> rusqlite::Result<Item> {
     let n = |i: usize| r.get::<_, Option<i64>>(i);
     Ok(Item {
         id: r.get(0)?,
@@ -203,11 +226,16 @@ fn item_row(r: &Row) -> rusqlite::Result<Item> {
         logo: r.get(24)?,
         episode_title: r.get(25)?,
         episode_overview: r.get(26)?,
+        category: r.get(27)?,
+        tags: serde_json::from_str(r.get::<_, Option<String>>(28)?.as_deref().unwrap_or("[]"))
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(28, rusqlite::types::Type::Text, Box::new(e)))?,
+        manual_override: r.get(29)?,
+        media_type: r.get(30)?,
     })
 }
 
 pub fn item(conn: &Connection, id: i64) -> Result<Option<Item>, Error> {
-    let sql = format!("SELECT {ITEM} FROM library_files WHERE id = ?1");
+    let sql = format!("SELECT {ITEM_COLUMNS} FROM library_files f WHERE f.id = ?1");
     Ok(conn.query_row(&sql, [id], item_row).optional()?)
 }
 
@@ -305,7 +333,7 @@ pub(crate) fn int(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
-pub(crate) fn upsert(conn: &Connection, f: &NewFile, now: i64) -> Result<(), Error> {
+pub(crate) fn upsert(conn: &Connection, f: &NewFile, now: i64) -> Result<i64, Error> {
     let p = f.probed;
     let video = p.video.as_ref();
     let id: i64 = conn.query_row(
@@ -317,9 +345,9 @@ pub(crate) fn upsert(conn: &Connection, f: &NewFile, now: i64) -> Result<(), Err
              oshash = excluded.oshash, container = excluded.container, duration_ms = excluded.duration_ms,
              video_codec = excluded.video_codec, width = excluded.width, height = excluded.height,
              hdr = excluded.hdr, keyframes = excluded.keyframes,
-             backdrop = CASE WHEN oshash != excluded.oshash AND backdrop LIKE 'still-%'
+             backdrop = CASE WHEN manual_override=0 AND oshash != excluded.oshash AND backdrop LIKE 'still-%'
                  THEN NULL ELSE backdrop END,
-             still = CASE WHEN oshash != excluded.oshash AND still LIKE 'still-%'
+             still = CASE WHEN manual_override=0 AND oshash != excluded.oshash AND still LIKE 'still-%'
                  THEN NULL ELSE still END
          RETURNING id",
         params![
@@ -355,7 +383,7 @@ pub(crate) fn upsert(conn: &Connection, f: &NewFile, now: i64) -> Result<(), Err
         let kind = if s.kind == StreamKind::Audio { "audio" } else { "subtitle" };
         stmt.execute(params![id, idx, kind, s.codec, s.language, s.title, s.channels, s.default, s.forced])?;
     }
-    Ok(())
+    Ok(id)
 }
 
 /// Known files directly in `dir`: path -> (id, size, mtime).
@@ -407,7 +435,7 @@ pub(crate) fn remove_subtree(conn: &Connection, dir: &str) -> Result<u32, Error>
 /// Files not yet looked up on TMDB, as their parsed names.
 pub(crate) fn pending(conn: &Connection, root: &Path) -> Result<Vec<(i64, Parsed)>, Error> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, year, season, episode, episode_end, edition FROM library_files WHERE matched = 0 AND root = ?1",
+        "SELECT id, title, year, season, episode, episode_end, edition FROM library_files WHERE manual_override=0 AND matched = 0 AND root = ?1",
     )?;
     let rows = stmt.query_map([root.to_string_lossy()], |r| {
         let n = |i: usize| r.get::<_, Option<i64>>(i).map(|v| v.and_then(|v| u16::try_from(v).ok()));
@@ -428,7 +456,7 @@ pub(crate) fn pending(conn: &Connection, root: &Path) -> Result<Vec<(i64, Parsed
 
 /// Records the outcome of a lookup: `None` means TMDB has nothing by that name. `still` is this
 /// file's own TMDB image; without one a local still is kept.
-pub(crate) fn set_match(
+pub fn set_match(
     conn: &Connection,
     id: i64,
     m: Option<&Match>,
@@ -439,7 +467,7 @@ pub(crate) fn set_match(
     conn.execute(
         "UPDATE library_files SET matched = 1, tmdb_id = ?2, tmdb_media = ?3, tmdb_title = ?4, tmdb_year = ?5,
              poster = ?6, backdrop = ?7, still = COALESCE(?8, still), overview = ?9, logo = ?10,
-             episode_title = ?11, episode_overview = ?12 WHERE id = ?1",
+             episode_title = ?11, episode_overview = ?12 WHERE id = ?1 AND manual_override=0",
         params![
             id,
             m.map(|m| int(m.id)),

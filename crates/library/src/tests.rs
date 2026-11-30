@@ -449,3 +449,32 @@ fn first_scan_of_10k_files() {
     println!("unchanged rescan: {:?} {again:?}", t.elapsed());
     assert_eq!(again.opened, 0);
 }
+
+#[test]
+fn manual_match_and_generated_images_survive_changed_media_and_a_pending_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("First.mp4");
+    write(&path, &mp4(1));
+    let mut conn = db();
+    scanner().scan(&mut conn, dir.path()).unwrap();
+    assert!(item(&conn, 1).unwrap().unwrap().tags.is_empty());
+    conn.execute_batch(
+        r#"UPDATE library_files SET title='Edited',year=2002,season=3,episode=2,episode_end=4,
+        tmdb_id=42,tmdb_media='tv',tmdb_title='Fixed',tmdb_year=2003,poster='/p.jpg',backdrop='still-before.jpg',
+        still='still-before.jpg',logo='/l.png',overview='Overview',episode_title='Episode',episode_overview='Plot',
+        category='Anime',tags='["A","B"]',manual_override=1"#,
+    )
+    .unwrap();
+    let before = item(&conn, 1).unwrap().unwrap();
+    write(&path, &mp4(2));
+    let scanner = Scanner::new(Some(Tmdb::new("test", |_| panic!("should skip override"))), dir.path().join("artwork"));
+    assert_eq!(scanner.scan(&mut conn, dir.path()).unwrap().updated, 1);
+    // Even a lookup already in flight when the edit landed may not write stale metadata.
+    set_match(&conn, 1, None, &Default::default(), &Default::default(), None).unwrap();
+    let after = item(&conn, 1).unwrap().unwrap();
+    assert_ne!(before.oshash, after.oshash);
+    assert_eq!(
+        after,
+        Item { size: after.size, oshash: after.oshash.clone(), duration_ms: after.duration_ms, ..before }
+    );
+}

@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 flicks-container = { path = "../container", features = ["matroska"] }
 flicks-metadata = { path = "../metadata" }
+serde_json = "1"
+flicks-mpegts = { path = "../mpegts" }
 notify = "8"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 thiserror = "2"

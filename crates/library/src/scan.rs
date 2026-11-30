@@ -14,7 +14,7 @@ use crate::{Error, probe};
 
 /// Deeper than any real library; bounds the recursion.
 const MAX_DEPTH: usize = 64;
-const EXTENSIONS: &[&str] = &["mkv", "webm", "mp4", "m4v", "mov"];
+const EXTENSIONS: &[&str] = &["mkv", "webm", "mp4", "m4v", "mov", "ts", "avi"];
 
 /// What a scan did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -151,7 +151,7 @@ impl Scanner {
                 continue;
             };
             report.opened += 1;
-            match probe::probe(&file) {
+            match probe::probe(&file, &e.path) {
                 Ok(p) => {
                     let rel = e.path.strip_prefix(root).unwrap_or(&e.path);
                     let rel: Vec<&str> = rel.components().filter_map(|c| c.as_os_str().to_str()).collect();
@@ -287,12 +287,7 @@ fn list(dir: &Path) -> io::Result<Vec<Entry>> {
         if !video {
             continue;
         }
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .and_then(|d| i64::try_from(d.as_nanos()).ok())
-            .unwrap_or(0);
+        let mtime_ns = meta.modified().map(mtime_ns).unwrap_or(0);
         out.push(Entry { name, path, is_dir: false, size: meta.len(), mtime_ns });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -316,6 +311,10 @@ fn listing_hash(entries: &[Entry]) -> i64 {
     i64::from_ne_bytes(h.to_ne_bytes())
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn mtime_ns(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_nanos()).ok()).unwrap_or(0)
+}
+
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0)
 }
