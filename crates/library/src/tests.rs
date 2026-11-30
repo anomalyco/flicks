@@ -210,22 +210,35 @@ fn a_file_that_is_not_media_is_retried_not_cataloged() {
     assert_eq!(count(&conn), 1);
 }
 
-/// TMDB responses as recorded: one show search, and a JPEG for the poster.
+/// TMDB responses as recorded: a show and a movie search, the show's details with its logos, its
+/// episodes, and a JPEG (or a PNG for logos) for every image. The movie's details are down.
 fn tmdb(requests: Arc<AtomicUsize>) -> Tmdb {
     Tmdb::new("key", move |url| {
         requests.fetch_add(1, Ordering::SeqCst);
+        if url.contains("image.tmdb.org/t/p/w500/") {
+            return Ok(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec());
+        }
         if url.contains("image.tmdb.org") {
             return Ok(vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]);
         }
         if url.contains("/episode/3?") {
             return Err(flicks_metadata::Error::NotFound);
         }
+        if url.contains("/movie/27205?") {
+            return Err(flicks_metadata::Error::Http("503".into()));
+        }
         let body = if url.contains("search/tv") && url.contains("Severance") {
             r#"{"results":[{"id":95396,"name":"Severance","original_name":"Severance","first_air_date":"2022-02-17","poster_path":"/p1.jpg","backdrop_path":"/b1.jpg"}]}"#
+        } else if url.contains("search/movie") && url.contains("Inception") {
+            r#"{"results":[{"id":27205,"title":"Inception","original_title":"Inception","release_date":"2010-07-15","poster_path":"/p2.jpg","backdrop_path":"/b2.jpg"}]}"#
+        } else if url.contains("/tv/95396?") && url.contains("append_to_response=images") {
+            r#"{"id":95396,"overview":"Mark leads a team of office workers.","images":{"logos":[
+                {"file_path":"/vector.svg","iso_639_1":"en"},{"file_path":"/de.png","iso_639_1":"de"},
+                {"file_path":"/plain.png","iso_639_1":null},{"file_path":"/logo1.png","iso_639_1":"en"}]}}"#
         } else if url.contains("/episode/1?") {
-            r#"{"still_path":"/e1.jpg"}"#
+            r#"{"still_path":"/e1.jpg","name":"Good News About Hell","overview":"Mark is promoted."}"#
         } else if url.contains("/episode/2?") {
-            r#"{"still_path":"/e2.jpg"}"#
+            r#"{"still_path":"/e2.jpg","name":"Half Loop","overview":""}"#
         } else {
             r#"{"results":[]}"#
         };
@@ -240,12 +253,13 @@ fn matches_on_tmdb_once_per_title_and_works_without_a_key() {
         write(&dir.path().join(format!("Severance (2022)/Season 01/Severance - S01E0{ep}.mkv")), &mkv(1));
     }
     write(&dir.path().join("Home Video 2019.mkv"), &mkv(1));
+    write(&dir.path().join("Inception (2010).mkv"), &mkv(1));
     let mut conn = db();
 
     // No key: everything is cataloged under its parsed name and waits for a match.
     scanner().scan(&mut conn, dir.path()).unwrap();
-    assert_eq!(count(&conn), 4);
-    assert_eq!(pending_count(&conn), 4);
+    assert_eq!(count(&conn), 5);
+    assert_eq!(pending_count(&conn), 5);
     conn.execute("UPDATE library_files SET still='still-0123456789abcdef.jpg', backdrop='still-0123456789abcdef.jpg' WHERE season=1", []).unwrap();
 
     // A key later: the next scan matches what is waiting, one request per distinct title.
@@ -253,11 +267,13 @@ fn matches_on_tmdb_once_per_title_and_works_without_a_key() {
     let art = tempfile::tempdir().unwrap();
     let with_key = Scanner::new(Some(tmdb(requests.clone())), art.path().to_path_buf());
     with_key.scan(&mut conn, dir.path()).unwrap();
-    // Two searches for the unknown title (with the year, then without), one for the show,
-    // two series images, three episode lookups and two episode images.
-    assert_eq!(requests.load(Ordering::SeqCst), 10);
+    // Two searches for the unknown title (with the year, then without). The movie: a search, its
+    // failed details, poster and backdrop at two sizes (the backdrop is also its still). The show:
+    // a search, its details, poster, backdrop at two sizes and logo, three episode lookups and two
+    // episode images.
+    assert_eq!(requests.load(Ordering::SeqCst), 18);
     assert_eq!(pending_count(&conn), 0);
-    let shows: Vec<Item> = (2..=4).map(|id| item(&conn, id).unwrap().unwrap()).collect();
+    let shows: Vec<Item> = (3..=5).map(|id| item(&conn, id).unwrap().unwrap()).collect();
     assert_eq!(shows.len(), 3);
     assert!(shows.iter().all(|i| i.tmdb_id == Some(95396) && i.poster.as_deref() == Some("/p1.jpg")));
     assert_eq!(shows.iter().map(|i| i.episode).collect::<Vec<_>>(), [Some(1), Some(2), Some(3)]);
@@ -266,14 +282,31 @@ fn matches_on_tmdb_once_per_title_and_works_without_a_key() {
         [Some("/e1.jpg"), Some("/e2.jpg"), Some("still-0123456789abcdef.jpg")]
     );
     assert!(shows.iter().all(|i| i.backdrop.as_deref() == Some("/b1.jpg")));
+    // The English PNG logo wins over the SVG, the other language and the language-free one.
+    assert!(shows.iter().all(|i| i.logo.as_deref() == Some("/logo1.png")
+        && i.overview.as_deref() == Some("Mark leads a team of office workers.")));
+    assert_eq!(
+        shows.iter().map(|i| (i.episode_title.as_deref(), i.episode_overview.as_deref())).collect::<Vec<_>>(),
+        [(Some("Good News About Hell"), Some("Mark is promoted.")), (Some("Half Loop"), None), (None, None)]
+    );
     assert!(art.path().join("w780-e1.jpg").is_file() && art.path().join("w780-e2.jpg").is_file());
-    assert!(art.path().join("w342-p1.jpg").is_file());
+    assert!(art.path().join("w342-p1.jpg").is_file() && art.path().join("w780-b1.jpg").is_file());
+    assert!(art.path().join("w1280-b1.jpg").is_file());
+    assert!(fs::read(art.path().join("logo-w500-logo1.png")).unwrap().starts_with(b"\x89PNG"));
+    // A failed details request keeps the match, without a synopsis or logo.
+    let movie = item(&conn, 2).unwrap().unwrap();
+    assert_eq!(
+        (movie.title.as_str(), movie.tmdb_id, movie.overview, movie.logo),
+        ("Inception", Some(27205), None, None)
+    );
+    assert_eq!(movie.still.as_deref(), Some("/b2.jpg"));
+    assert!(art.path().join("w1280-b2.jpg").is_file() && art.path().join("w780-b2.jpg").is_file());
     let home = item(&conn, 1).unwrap().unwrap();
     assert_eq!((home.title.as_str(), home.tmdb_id), ("Home Video", None));
 
     // Settled: another scan makes no requests.
     with_key.scan(&mut conn, dir.path()).unwrap();
-    assert_eq!(requests.load(Ordering::SeqCst), 10);
+    assert_eq!(requests.load(Ordering::SeqCst), 18);
 }
 
 #[test]
@@ -295,6 +328,30 @@ fn still_migration_preserves_series_art_and_backfills_existing_episodes() {
     migrate(&conn).unwrap();
     assert_eq!(pending_count(&conn), 0, "migration runs only once");
     assert_eq!(item(&conn, 1).unwrap().unwrap().backdrop.as_deref(), Some("/series.jpg"));
+}
+
+#[test]
+fn details_migration_looks_matched_files_up_once_more() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("Show.S01E01.mkv"), &mkv(1));
+    write(&dir.path().join("Home Video.mkv"), &mkv(2));
+    let mut conn = db();
+    scanner().scan(&mut conn, dir.path()).unwrap();
+    conn.execute_batch(
+        "ALTER TABLE library_files DROP COLUMN overview;
+        ALTER TABLE library_files DROP COLUMN logo;
+        ALTER TABLE library_files DROP COLUMN episode_title;
+        ALTER TABLE library_files DROP COLUMN episode_overview;
+        UPDATE library_files SET matched=1;
+        UPDATE library_files SET tmdb_id=7, tmdb_media='tv' WHERE season=1;",
+    )
+    .unwrap();
+    migrate(&conn).unwrap();
+    assert_eq!(pending_count(&conn), 1, "only the matched file is looked up again");
+    assert_eq!(item(&conn, 2).unwrap().unwrap().logo, None);
+    conn.execute("UPDATE library_files SET matched=1", []).unwrap();
+    migrate(&conn).unwrap();
+    assert_eq!(pending_count(&conn), 0, "migration runs only once");
 }
 
 fn pending_count(conn: &Connection) -> i64 {

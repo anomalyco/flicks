@@ -1464,7 +1464,8 @@ async fn catalog_play_ranges_and_private_progress() {
         .db
         .call(move |conn| {
             conn.execute(
-                "UPDATE library_files SET poster='/p1.jpg', backdrop='/b1.jpg', still='/e1.jpg' WHERE id=?1",
+                "UPDATE library_files SET poster='/p1.jpg', backdrop='/b1.jpg', still='/e1.jpg', logo='/l1.png',
+                 overview='A synopsis.', episode_title='Pilot', episode_overview='It starts.' WHERE id=?1",
                 [id],
             )?;
             Ok(())
@@ -1475,8 +1476,23 @@ async fn catalog_play_ranges_and_private_progress() {
     assert_eq!(detail["item"]["poster"], "w342-p1.jpg");
     assert_eq!(detail["item"]["backdrop"], "w780-b1.jpg");
     assert_eq!(detail["item"]["still"], "w780-e1.jpg");
+    assert_eq!(detail["item"]["logo"], "logo-w500-l1.png");
+    assert_eq!(detail["item"]["overview"], "A synopsis.");
+    assert_eq!(detail["item"]["episode_title"], "Pilot");
+    assert_eq!(detail["item"]["episode_overview"], "It starts.");
     let list: Value = viewer.call(Method::GET, "/items", None::<&()>).await.unwrap();
     assert_eq!(list[0]["item"], detail["item"]);
+    let png = *b"\x89PNG\r\n\x1a\n";
+    std::fs::write(art.join("logo-w500-l1.png"), png).unwrap();
+    std::fs::write(art.join("w1280-b1.jpg"), jpeg).unwrap();
+    for (path, kind, body) in
+        [("/artwork/logo-w500-l1.png", "image/png", &png[..]), ("/artwork/w1280-b1.jpg", "image/jpeg", &jpeg[..])]
+    {
+        let reply = api_request(&server.state, &viewer, path, None).await;
+        assert_eq!(reply.status(), StatusCode::OK, "{path}");
+        assert_eq!(reply.headers()["content-type"], kind);
+        assert_eq!(reply.into_body().collect().await.unwrap().to_bytes().as_ref(), body);
+    }
     let art_path = "/artwork/w342-p1.jpg";
     let reply = api_request(&server.state, &viewer, art_path, None).await;
     assert_eq!(reply.status(), StatusCode::OK);
@@ -1509,6 +1525,10 @@ async fn catalog_play_ranges_and_private_progress() {
         "/artwork/w342-x/y.jpg",
         "/artwork/w342-.jpg",
         "/artwork/w100-p1.jpg",
+        "/artwork/logo-w500-l1.jpg",
+        "/artwork/logo-w500-l1.svg",
+        "/artwork/w1280-b1.png",
+        "/artwork/logo-w500-..png",
     ] {
         assert_eq!(api_request(&server.state, &viewer, path, None).await.status(), StatusCode::BAD_REQUEST);
     }

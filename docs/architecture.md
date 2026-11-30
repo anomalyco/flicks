@@ -89,10 +89,12 @@ List routes (`items`, `search`, `home`, `progress`) accept `library=<id>`, `limi
 clamped to 1–200) and `offset` (default 0); for home these apply to each row. Search `q` is
 UTF-8 percent-encoded, with `+` also accepted for a space. Unknown query parameters are 400.
 Items contain `id`, `title`, `year`, `season`, `episode`, `episode_end`, `edition`, `tmdb_id`,
-`tmdb_media`, `poster`, `backdrop`, `added_at` (Unix seconds), `size`, `oshash`, `container`,
-`duration_ms`, `video_codec`, `width`, `height`, `hdr`; unavailable facts are `null`. Artwork
-values are local cache names (`w342-<id>.jpg` for posters, `w780-<id>.jpg` for backdrops), fetched
-through signed `/artwork/{name}` requests. Clients never contact TMDB. Streams are audio/subtitle tracks in file order:
+`tmdb_media`, `poster`, `backdrop`, `still`, `logo`, `overview` (the movie's or series'
+synopsis), `episode_title`, `episode_overview`, `added_at` (Unix seconds), `size`, `oshash`,
+`container`, `duration_ms`, `video_codec`, `width`, `height`, `hdr`; unavailable facts are `null`.
+Artwork values are local cache names (`w342-<id>.jpg` for posters, `w780-<id>.jpg` for backdrops
+and stills, `logo-w500-<id>.png` for title logos), fetched through signed `/artwork/{name}`
+requests; every TMDB backdrop is also cached as `w1280-<id>.jpg` for full-width display. Clients never contact TMDB. Streams are audio/subtitle tracks in file order:
 `{kind, codec, language, title, channels, default, forced}`; video facts are on the item.
 
 Progress PUT takes exactly `{position, played, updated_at}`: nonnegative integer milliseconds

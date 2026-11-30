@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use flicks_metadata::{ArtworkKind, Error, Media, Tmdb, cache_artwork, normalize, parse};
+use flicks_metadata::{ArtworkKind, Details, Episode, Error, Match, Media, Tmdb, cache_artwork, normalize, parse};
 
 /// The canned answer for a search URL, as "movie|<normalized query>|<year or empty>".
 fn replay() -> Tmdb {
@@ -96,29 +96,86 @@ fn no_key_means_no_client() {
 }
 
 #[test]
-fn episode_stills_missing_images_and_failures() {
-    for (body, expected) in [
-        (r#"{"still_path":"/episode.jpg"}"#, Some("/episode.jpg")),
-        (r#"{"still_path":null}"#, None),
-        (r#"{"still_path":""}"#, None),
+fn episodes_missing_images_and_failures() {
+    for (body, still, title, overview) in [
+        (
+            r#"{"still_path":"/episode.jpg","name":"Pilot","overview":"It starts."}"#,
+            Some("/episode.jpg"),
+            Some("Pilot"),
+            Some("It starts."),
+        ),
+        (r#"{"still_path":null,"name":"Pilot","overview":""}"#, None, Some("Pilot"), None),
+        (r#"{"still_path":"","name":1}"#, None, None, None),
     ] {
         let tmdb = Tmdb::new("k", move |url| {
             assert_eq!(url, "https://api.themoviedb.org/3/tv/7/season/1/episode/2?api_key=k");
             Ok(body.as_bytes().to_vec())
         });
-        assert_eq!(tmdb.episode_still(7, 1, 2).unwrap().as_deref(), expected);
+        let e = tmdb.episode(7, 1, 2).unwrap();
+        assert_eq!((e.still.as_deref(), e.title.as_deref(), e.overview.as_deref()), (still, title, overview));
     }
-    assert_eq!(Tmdb::new("k", |_| Err(Error::NotFound)).episode_still(7, 1, 2).unwrap(), None);
-    assert!(Tmdb::new("k", |_| Err(Error::Http("down".into()))).episode_still(7, 1, 2).is_err());
-    assert!(Tmdb::new("k", |_| Ok(b"not json".to_vec())).episode_still(7, 1, 2).is_err());
+    assert_eq!(Tmdb::new("k", |_| Err(Error::NotFound)).episode(7, 1, 2).unwrap(), Episode::default());
+    assert!(Tmdb::new("k", |_| Err(Error::Http("down".into()))).episode(7, 1, 2).is_err());
+    assert!(Tmdb::new("k", |_| Ok(b"not json".to_vec())).episode(7, 1, 2).is_err());
+}
+
+#[test]
+fn details_take_the_synopsis_and_an_english_png_logo() {
+    let m = Match { id: 9, media: Media::Tv, title: "Show".into(), year: None, poster: None, backdrop: None };
+    for (logos, want) in [
+        (
+            r#"[{"file_path":"/en.svg","iso_639_1":"en"},{"file_path":"/none.png","iso_639_1":null},{"file_path":"/en.png","iso_639_1":"en"}]"#,
+            Some("/en.png"),
+        ),
+        (
+            r#"[{"file_path":"/en.svg","iso_639_1":"en"},{"file_path":"/fr.png","iso_639_1":"fr"},{"file_path":"/none.png","iso_639_1":null}]"#,
+            Some("/none.png"),
+        ),
+        (r#"[{"file_path":"/en.svg","iso_639_1":"en"},{"file_path":1,"iso_639_1":"en"},{"iso_639_1":null}]"#, None),
+        ("[]", None),
+        (r#""x""#, None),
+    ] {
+        let body = format!(r#"{{"overview":"About it.","images":{{"logos":{logos}}}}}"#);
+        let tmdb = Tmdb::new("k", move |url| {
+            assert_eq!(
+                url,
+                "https://api.themoviedb.org/3/tv/9?api_key=k&append_to_response=images&include_image_language=en,null"
+            );
+            Ok(body.clone().into_bytes())
+        });
+        assert_eq!(
+            tmdb.details(&m).unwrap(),
+            Details { overview: Some("About it.".into()), logo: want.map(Into::into) }
+        );
+    }
+    let movie = Match { media: Media::Movie, ..m.clone() };
+    let tmdb = Tmdb::new("k", |url| {
+        assert!(url.starts_with("https://api.themoviedb.org/3/movie/9?"));
+        Ok(br#"{"overview":""}"#.to_vec())
+    });
+    assert_eq!(tmdb.details(&movie).unwrap(), Details::default());
+    assert!(Tmdb::new("k", |_| Err(Error::Http("down".into()))).details(&m).is_err());
 }
 
 #[test]
 fn unusable_responses_are_errors_not_panics() {
     let p = parse("Movies/Inception (2010)/Inception (2010).mkv");
-    for body in ["", "not json", "[]", "{}", r#"{"results":"x"}"#, r#"{"results":[{"id":"x","title":1}]}"#] {
+    let m = Match { id: 1, media: Media::Movie, title: "x".into(), year: None, poster: None, backdrop: None };
+    for body in [
+        "",
+        "not json",
+        "[]",
+        "{}",
+        r#"{"results":"x"}"#,
+        r#"{"results":[{"id":"x","title":1}]}"#,
+        r#"{"images":[]}"#,
+        r#"{"images":{"logos":[null,1,{"file_path":null}]},"overview":[]}"#,
+        r#"{"overview":"truncated"#,
+    ] {
         let tmdb = Tmdb::new("k", move |_| Ok(body.as_bytes().to_vec()));
         let _ = tmdb.find(&p);
+        let _ = tmdb.details(&m);
+        let _ = tmdb.episode(1, 1, 1);
     }
     let down = Tmdb::new("k", |_| Err(Error::Http("down".into())));
     assert!(down.find(&p).is_err());
@@ -149,6 +206,19 @@ fn artwork_is_downloaded_once_and_stored_as_sent() {
     assert_eq!(fetches.load(Ordering::SeqCst), 1);
     assert_eq!(file.file_name().and_then(|n| n.to_str()), Some("w342-poster100001.jpg"));
     assert_eq!(std::fs::read(&file).expect("read"), jpeg());
+
+    // Large backdrops are cached at w1280, logos as PNG at w500.
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    let tmdb = Tmdb::new("k", move |url| match url {
+        "https://image.tmdb.org/t/p/w1280/back1.jpg" => Ok(jpeg()),
+        "https://image.tmdb.org/t/p/w500/logo1.png" => Ok(png.clone()),
+        _ => Err(Error::Http(format!("unexpected {url}"))),
+    });
+    let backdrop = cache_artwork(&tmdb, dir.path(), ArtworkKind::LargeBackdrop, "/back1.jpg").expect("backdrop");
+    assert_eq!(backdrop.file_name().and_then(|n| n.to_str()), Some("w1280-back1.jpg"));
+    let logo = cache_artwork(&tmdb, dir.path(), ArtworkKind::Logo, "/logo1.png").expect("logo");
+    assert_eq!(logo.file_name().and_then(|n| n.to_str()), Some("logo-w500-logo1.png"));
+    assert!(std::fs::read(&logo).expect("read").starts_with(b"\x89PNG"));
 }
 
 #[test]
@@ -161,5 +231,16 @@ fn artwork_refuses_bad_paths_and_images() {
     assert!(cache_artwork(&tmdb, dir.path(), ArtworkKind::Poster, "/ok.jpg").is_err());
     let huge = Tmdb::new("k", |_| Ok(vec![0xFF; 5 << 20]));
     assert!(cache_artwork(&huge, dir.path(), ArtworkKind::Poster, "/ok.jpg").is_err());
+    // Logos are PNGs: a JPEG, an SVG path or a JPEG path is refused.
+    let jpeg_logo = Tmdb::new("k", |_| Ok(jpeg()));
+    for bad in ["/ok.png", "/ok.svg", "/ok.jpg", "/../ok.png", "/.png"] {
+        assert!(cache_artwork(&jpeg_logo, dir.path(), ArtworkKind::Logo, bad).is_err(), "{bad}");
+    }
+    let huge_png = Tmdb::new("k", |_| {
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        b.resize(5 << 20, 0);
+        Ok(b)
+    });
+    assert!(cache_artwork(&huge_png, dir.path(), ArtworkKind::Logo, "/ok.png").is_err());
     assert!(std::fs::read_dir(dir.path()).expect("dir").next().is_none(), "nothing written");
 }

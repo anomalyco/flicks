@@ -76,13 +76,17 @@ pub(super) fn open(root: &str, path: &str) -> io::Result<File> {
 }
 
 pub(super) async fn artwork(state: &State, name: &str) -> Result<Reply, Error> {
-    let Some(id) = name
+    let jpeg = name
         .strip_prefix("w342-")
         .or_else(|| name.strip_prefix("w780-"))
+        .or_else(|| name.strip_prefix("w1280-"))
         .or_else(|| name.strip_prefix("still-v2-"))
-        .and_then(|s| s.strip_suffix(".jpg"))
-    else {
-        return Ok(status(StatusCode::BAD_REQUEST));
+        .and_then(|s| s.strip_suffix(".jpg"));
+    let png = name.strip_prefix("logo-w500-").and_then(|s| s.strip_suffix(".png"));
+    let (id, content_type) = match (jpeg, png) {
+        (Some(id), _) => (id, "image/jpeg"),
+        (_, Some(id)) => (id, "image/png"),
+        _ => return Ok(status(StatusCode::BAD_REQUEST)),
     };
     if !super::image_id(id) {
         return Ok(status(StatusCode::BAD_REQUEST));
@@ -99,7 +103,7 @@ pub(super) async fn artwork(state: &State, name: &str) -> Result<Reply, Error> {
     let len = file.metadata()?.len();
     let mut reply = Response::new(FileBody { file: tokio::fs::File::from_std(file), remaining: len }.boxed());
     insert(&mut reply, CONTENT_LENGTH, len.to_string())?;
-    reply.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+    reply.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     Ok(reply)
 }
 

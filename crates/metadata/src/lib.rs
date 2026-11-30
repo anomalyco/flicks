@@ -5,7 +5,7 @@
 //!   no key and no network.
 //! - [`Tmdb`]: matches a [`Parsed`] name on TMDB. Only exists when `FLICKS_TMDB_KEY` is set
 //!   ([`Tmdb::from_env`]); without it everything still scans and plays under its parsed name.
-//! - [`cache_artwork`]: downloads a TMDB image once and stores the JPEG as sent.
+//! - [`cache_artwork`]: downloads a TMDB image once and stores it as sent (JPEG, or PNG for logos).
 #![cfg_attr(
     not(test),
     deny(
@@ -24,7 +24,7 @@ mod tmdb;
 
 pub use artwork::{ArtworkKind, cache_artwork};
 pub use parse::{Parsed, normalize, parse};
-pub use tmdb::{Match, Media, Tmdb};
+pub use tmdb::{Details, Episode, Match, Media, Tmdb};
 
 /// Everything that can go wrong here. Callers log it and carry on with the parsed name.
 #[derive(Debug, thiserror::Error)]
