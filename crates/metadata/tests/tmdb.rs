@@ -121,7 +121,16 @@ fn episodes_missing_images_and_failures() {
 
 #[test]
 fn details_take_the_synopsis_and_an_english_png_logo() {
-    let m = Match { id: 9, media: Media::Tv, title: "Show".into(), year: None, poster: None, backdrop: None };
+    let m = Match {
+        id: 9,
+        media: Media::Tv,
+        title: "Show".into(),
+        year: None,
+        poster: None,
+        backdrop: None,
+        details: Details::default(),
+        episode: Episode::default(),
+    };
     for (logos, want) in [
         (
             r#"[{"file_path":"/en.svg","iso_639_1":"en"},{"file_path":"/none.png","iso_639_1":null},{"file_path":"/en.png","iso_639_1":"en"}]"#,
@@ -160,7 +169,16 @@ fn details_take_the_synopsis_and_an_english_png_logo() {
 #[test]
 fn unusable_responses_are_errors_not_panics() {
     let p = parse("Movies/Inception (2010)/Inception (2010).mkv");
-    let m = Match { id: 1, media: Media::Movie, title: "x".into(), year: None, poster: None, backdrop: None };
+    let m = Match {
+        id: 1,
+        media: Media::Movie,
+        title: "x".into(),
+        year: None,
+        poster: None,
+        backdrop: None,
+        details: Details::default(),
+        episode: Episode::default(),
+    };
     for body in [
         "",
         "not json",
@@ -243,4 +261,36 @@ fn artwork_refuses_bad_paths_and_images() {
     });
     assert!(cache_artwork(&huge_png, dir.path(), ArtworkKind::Logo, "/ok.png").is_err());
     assert!(std::fs::read_dir(dir.path()).expect("dir").next().is_none(), "nothing written");
+}
+
+#[test]
+fn fix_match_search_and_full_episode_by_id() {
+    use serde_json::json;
+    let tv = json!({"id":42,"name":"New Show","first_air_date":"2020-03-01","media_type":"tv",
+        "poster_path":"/p.jpg","backdrop_path":"/b.jpg","overview":"Series","images":{"logos":[{"file_path":"/l.png"}]}});
+    let tmdb = Tmdb::new("test", move |url| {
+        if url.contains("/search/multi?") {
+            assert!(url.ends_with("query=New%20%26%20Old"));
+            let mut rows = vec![
+                json!({"id":9,"name":"Actor","media_type":"person"}),
+                json!({"id":8,"title":"New","media_type":"movie","release_date":"2019-01-01"}),
+            ];
+            rows.extend(std::iter::repeat_n(tv.clone(), 15));
+            Ok(json!({"results":rows}).to_string().into_bytes())
+        } else if url.contains("/tv/42/season/3/episode/2?") {
+            Ok(json!({"name":"Episode","still_path":"/s.jpg","overview":"Story"}).to_string().into_bytes())
+        } else {
+            assert!(url.contains("/tv/42?"));
+            Ok(tv.to_string().into_bytes())
+        }
+    });
+    let rows = tmdb.search_candidates("New & Old", None, Some(2020)).unwrap();
+    assert_eq!(rows.len(), 12);
+    assert!(rows.iter().all(|r| r.tmdb_id == 42 && r.media == Media::Tv && r.year == Some(2020)));
+    let m = tmdb.fetch_by_id(42, Media::Tv, Some(3), Some(2)).unwrap();
+    assert_eq!((m.details.overview.as_deref(), m.details.logo.as_deref()), (Some("Series"), Some("/l.png")));
+    assert_eq!(
+        m.episode,
+        Episode { title: Some("Episode".into()), still: Some("/s.jpg".into()), overview: Some("Story".into()) }
+    );
 }

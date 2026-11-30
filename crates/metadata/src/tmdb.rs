@@ -16,6 +16,27 @@ pub enum Media {
     Tv,
 }
 
+impl Media {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Movie => "movie",
+            Self::Tv => "tv",
+        }
+    }
+}
+
+/// A possible match shown to the administrator, in TMDB's relevance order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub tmdb_id: i64,
+    pub media: Media,
+    pub title: String,
+    pub year: Option<u16>,
+    pub overview: Option<String>,
+    pub poster_path: Option<String>,
+    pub backdrop_path: Option<String>,
+}
+
 /// The TMDB entry a name matched. `poster` and `backdrop` are TMDB image paths (`/abc.jpg`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Match {
@@ -25,6 +46,8 @@ pub struct Match {
     pub year: Option<u16>,
     pub poster: Option<String>,
     pub backdrop: Option<String>,
+    pub details: Details,
+    pub episode: Episode,
 }
 
 /// What [`Tmdb::details`] adds to a match. `logo` is a TMDB `.png` image path.
@@ -72,10 +95,13 @@ impl Tmdb {
     /// The best TMDB entry for a parsed name, or `None` when nothing has the same title (and a
     /// year within one of the parsed one). A show when the name has an episode, else a movie.
     pub fn find(&self, p: &Parsed) -> Result<Option<Match>, Error> {
+        self.find_as(p, if p.is_episode() { Media::Tv } else { Media::Movie })
+    }
+
+    pub fn find_as(&self, p: &Parsed, media: Media) -> Result<Option<Match>, Error> {
         if normalize(&p.title).is_empty() {
             return Ok(None);
         }
-        let media = if p.is_episode() { Media::Tv } else { Media::Movie };
         if p.year.is_some()
             && let Some(m) = self.search(p, media, true)?
         {
@@ -99,42 +125,99 @@ impl Tmdb {
 
     /// The synopsis and title logo of a match, in one request.
     pub fn details(&self, m: &Match) -> Result<Details, Error> {
-        let kind = match m.media {
-            Media::Movie => "movie",
-            Media::Tv => "tv",
-        };
+        Ok(details(&self.get_details(m.id, m.media)?))
+    }
+
+    fn get_details(&self, id: u64, media: Media) -> Result<Value, Error> {
         let url = format!(
-            "{API}/{kind}/{}?api_key={}&append_to_response=images&include_image_language=en,null",
-            m.id, self.key
+            "{API}/{}/{id}?api_key={}&append_to_response=images&include_image_language=en,null",
+            media.as_str(),
+            self.key
         );
-        let json: Value = serde_json::from_slice(&(self.fetch)(&url)?).map_err(|e| Error::Json(e.to_string()))?;
-        let logos = json.pointer("/images/logos").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-        let png = |lang: Option<&str>| {
-            logos.iter().take(100).find_map(|l| {
-                let path = l.get("file_path").and_then(Value::as_str)?;
-                (l.get("iso_639_1").and_then(Value::as_str) == lang && path.ends_with(".png")).then(|| path.to_string())
+        serde_json::from_slice(&(self.fetch)(&url)?).map_err(|e| Error::Json(e.to_string()))
+    }
+
+    pub fn fetch_by_id(
+        &self,
+        id: i64,
+        media: Media,
+        season: Option<u16>,
+        episode: Option<u16>,
+    ) -> Result<Match, Error> {
+        let id = u64::try_from(id).ok().filter(|id| *id > 0).ok_or(Error::NotFound)?;
+        let row = self.get_details(id, media)?;
+        let mut m = entry(&row, media).filter(|m| m.id == id).ok_or(Error::NotFound)?;
+        m.details = details(&row);
+        if let (Media::Tv, Some(s), Some(e)) = (media, season, episode) {
+            m.episode = self.episode(id, s, e)?;
+        }
+        Ok(m)
+    }
+
+    pub fn search_candidates(
+        &self,
+        query: &str,
+        media: Option<Media>,
+        year: Option<u16>,
+    ) -> Result<Vec<Candidate>, Error> {
+        let rows = self.search_rows(query, media, year)?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let media = match media {
+                    Some(media) => media,
+                    None => match row["media_type"].as_str()? {
+                        "movie" => Media::Movie,
+                        "tv" => Media::Tv,
+                        _ => return None,
+                    },
+                };
+                let m = entry(row, media)?;
+                if year.is_some() && m.year != year {
+                    return None;
+                }
+                Some(Candidate {
+                    tmdb_id: i64::try_from(m.id).ok()?,
+                    media,
+                    title: m.title,
+                    year: m.year,
+                    overview: text(row, "overview"),
+                    poster_path: m.poster,
+                    backdrop_path: m.backdrop,
+                })
             })
-        };
-        Ok(Details { overview: text(&json, "overview"), logo: png(Some("en")).or_else(|| png(None)) })
+            .take(12)
+            .collect())
+    }
+
+    fn search_rows(&self, query: &str, media: Option<Media>, year: Option<u16>) -> Result<Vec<Value>, Error> {
+        let mut url = format!(
+            "{API}/search/{}?api_key={}&query={}",
+            media.map_or("multi", Media::as_str),
+            self.key,
+            encode(query)
+        );
+        if let (Some(kind), Some(year)) = (media, year) {
+            let param = if kind == Media::Movie { "year" } else { "first_air_date_year" };
+            url.push_str(&format!("&{param}={year}"));
+        }
+        let mut json: Value = serde_json::from_slice(&(self.fetch)(&url)?).map_err(|e| Error::Json(e.to_string()))?;
+        json.get_mut("results")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .ok_or_else(|| Error::Json("no results".into()))
     }
 
     fn search(&self, p: &Parsed, media: Media, with_year: bool) -> Result<Option<Match>, Error> {
-        let (path, year_param) = match media {
-            Media::Movie => ("search/movie", "year"),
-            Media::Tv => ("search/tv", "first_air_date_year"),
-        };
-        let mut url = format!("{API}/{path}?api_key={}&query={}", self.key, encode(&p.title));
-        if let (true, Some(y)) = (with_year, p.year) {
-            url.push_str(&format!("&{year_param}={y}"));
-        }
-        let body = (self.fetch)(&url)?;
-        let json: Value = serde_json::from_slice(&body).map_err(|e| Error::Json(e.to_string()))?;
-        let results = json.get("results").and_then(Value::as_array).ok_or_else(|| Error::Json("no results".into()))?;
-
+        let results = self.search_rows(&p.title, Some(media), if with_year { p.year } else { None })?;
         let want = normalize(&p.title);
         let mut near = None;
         for r in results.iter().take(20) {
-            let Some(m) = candidate(r, media, &want) else { continue };
+            let Some(m) = entry(r, media) else { continue };
+            let original = if media == Media::Tv { "original_name" } else { "original_title" };
+            if normalize(&m.title) != want && !r[original].as_str().is_some_and(|s| normalize(s) == want) {
+                continue;
+            }
             match (p.year, m.year) {
                 (Some(a), Some(b)) if a == b => return Ok(Some(m)),
                 (Some(a), Some(b)) if a.abs_diff(b) <= 1 => {
@@ -148,18 +231,24 @@ impl Tmdb {
     }
 }
 
-/// The result as a `Match` when its title or original title is the wanted one.
-fn candidate(r: &Value, media: Media, want: &str) -> Option<Match> {
+fn details(json: &Value) -> Details {
+    let logos = json.pointer("/images/logos").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let png = |lang: Option<&str>| {
+        logos.iter().take(100).find_map(|l| {
+            let path = l.get("file_path").and_then(Value::as_str)?;
+            (l.get("iso_639_1").and_then(Value::as_str) == lang && path.ends_with(".png")).then(|| path.to_string())
+        })
+    };
+    Details { overview: text(json, "overview"), logo: png(Some("en")).or_else(|| png(None)) }
+}
+
+fn entry(r: &Value, media: Media) -> Option<Match> {
     let (title_key, original_key, date_key) = match media {
         Media::Movie => ("title", "original_title", "release_date"),
         Media::Tv => ("name", "original_name", "first_air_date"),
     };
     let text = |k: &str| r.get(k).and_then(Value::as_str);
     let title = text(title_key).or_else(|| text(original_key))?;
-    let same = |t: Option<&str>| t.is_some_and(|t| normalize(t) == want);
-    if !same(Some(title)) && !same(text(original_key)) {
-        return None;
-    }
     let path = |k: &str| text(k).filter(|p| !p.is_empty()).map(str::to_string);
     Some(Match {
         id: r.get("id").and_then(Value::as_u64)?,
@@ -168,6 +257,8 @@ fn candidate(r: &Value, media: Media, want: &str) -> Option<Match> {
         year: text(date_key).and_then(|d| d.get(..4)).and_then(|y| y.parse().ok()),
         poster: path("poster_path"),
         backdrop: path("backdrop_path"),
+        details: Details::default(),
+        episode: Episode::default(),
     })
 }
 
