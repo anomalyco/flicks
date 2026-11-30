@@ -24,7 +24,7 @@ mod tmdb;
 
 pub use artwork::{ArtworkKind, cache_artwork};
 pub use parse::{Parsed, normalize, parse};
-pub use tmdb::{Details, Episode, Match, Media, Tmdb};
+pub use tmdb::{Candidate, Details, Episode, Match, Media, Tmdb};
 
 /// Everything that can go wrong here. Callers log it and carry on with the parsed name.
 #[derive(Debug, thiserror::Error)]

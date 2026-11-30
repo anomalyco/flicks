@@ -59,6 +59,11 @@ pub fn catalog() -> Catalog {
 
 pub fn item(id: i64, name: &str, episode: Option<u16>, added_at: i64, minutes: u64) -> Item {
     Item {
+        category: None,
+        tags: Vec::new(),
+        manual_override: false,
+        media_type: if episode.is_some() { "tv".into() } else { "movie".into() },
+        folder_id: None,
         id,
         title: name.into(),
         year: Some(if episode.is_some() { 2026 } else { 2016 }),

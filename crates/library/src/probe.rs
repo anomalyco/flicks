@@ -16,25 +16,70 @@ pub(crate) struct Video {
     pub hdr: Option<&'static str>,
 }
 
-pub(crate) struct Probed {
-    pub size: u64,
-    pub oshash: u64,
-    pub container: &'static str,
-    pub duration_ms: Option<u64>,
-    pub video: Option<Video>,
-    pub streams: Vec<Stream>,
-    pub keyframes: Vec<Keyframe>,
+pub struct Probed {
+    pub(crate) size: u64,
+    pub(crate) oshash: u64,
+    pub(crate) container: &'static str,
+    pub(crate) duration_ms: Option<u64>,
+    pub(crate) video: Option<Video>,
+    pub(crate) streams: Vec<Stream>,
+    pub(crate) keyframes: Vec<Keyframe>,
 }
 
 /// Seek granularity is a second; an all-intra file would otherwise index every frame.
 const MIN_KEYFRAME_GAP_MS: u64 = 1000;
 
-pub(crate) fn probe(file: &File) -> io::Result<Probed> {
+impl Probed {
+    /// Probe a staged upload before making its final name visible.
+    pub fn read(file: &File, name: &std::path::Path) -> io::Result<Self> {
+        probe(file, name)
+    }
+
+    pub fn insert(
+        &self,
+        conn: &rusqlite::Connection,
+        root: &str,
+        path: &std::path::Path,
+        mtime: std::time::SystemTime,
+        parsed: &flicks_metadata::Parsed,
+    ) -> Result<i64, crate::Error> {
+        let dir =
+            path.parent().and_then(|dir| dir.to_str()).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let path = path.to_str().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let mtime_ns = crate::scan::mtime_ns(mtime);
+        crate::catalog::upsert(
+            conn,
+            &crate::catalog::NewFile { path, dir, root, mtime_ns, probed: self, parsed },
+            crate::scan::unix_now(),
+        )
+    }
+}
+
+pub(crate) fn probe(file: &File, name: &std::path::Path) -> io::Result<Probed> {
     let size = ByteSource::len(file);
     let oshash = oshash(file, size)?;
     let mut magic = [0u8; 4];
     file.read_at(0, &mut magic)?;
-    let parts = if magic == [0x1A, 0x45, 0xDF, 0xA3] { mkv(file)? } else { mp4(file)? };
+    let ext = name.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let parts = if magic == [0x1A, 0x45, 0xDF, 0xA3] {
+        mkv(file)?
+    } else if ext.eq_ignore_ascii_case("ts") || ext.eq_ignore_ascii_case("avi") {
+        // These containers can be served as files; we don't build a playback index for them yet.
+        let mut head = [0; 1024];
+        let head = &mut head[..size.min(1024) as usize];
+        file.read_at(0, head)?;
+        let container =
+            if ext.eq_ignore_ascii_case("avi") && head.starts_with(b"RIFF") && head.get(8..12) == Some(b"AVI ") {
+                "avi"
+            } else if matches!(flicks_mpegts::sniff(head), Some(flicks_mpegts::Format::Ts { .. })) {
+                "ts"
+            } else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "unrecognized media header"));
+            };
+        Parts { container, duration_ms: None, video: None, streams: Vec::new(), keyframes: Vec::new() }
+    } else {
+        mp4(file)?
+    };
     Ok(Probed {
         size,
         oshash,

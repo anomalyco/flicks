@@ -2,7 +2,9 @@
 
 mod files;
 pub(crate) mod hls;
+pub(crate) mod manage;
 mod scan;
+pub(crate) mod upload;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -29,8 +31,16 @@ fn library_error(error: library::Error) -> Error {
 
 /// Tables exist before accepting requests; slow scans run on a separate connection/thread.
 pub async fn start(state: &Arc<State>) -> Result<(), Error> {
-    migrate(state).await?;
-    scan::start(state)
+    state
+        .api
+        .started
+        .get_or_try_init(|| async {
+            migrate(state).await?;
+            upload::start(state).await?;
+            scan::start(state)
+        })
+        .await
+        .copied()
 }
 
 /// Creates the catalog and progress tables, without starting the scan worker.
@@ -91,8 +101,10 @@ async fn dispatch(state: &State, caller: &Caller, parts: &Parts, body: &[u8]) ->
                 .db
                 .call(move |conn| {
                     let Some(item) = visible_item(conn, id)? else { return Ok(Some(status(StatusCode::NOT_FOUND))) };
-                    Ok(Some(json(&json!({"item": item_json(&item), "streams": streams(conn, id)?,
-                    "progress": progress(conn, user, id)?}))))
+                    Ok(Some(json(
+                        &json!({"item": item_json(&item, folder_id(conn, &item)?), "streams": streams(conn, id)?,
+                    "progress": progress(conn, user, id)?}),
+                    )))
                 })
                 .await;
         }
@@ -192,8 +204,13 @@ fn visible_item(conn: &Connection, id: i64) -> Result<Option<library::Item>, Err
     library::item(conn, id).map_err(library_error)
 }
 
-fn item_json(it: &library::Item) -> Value {
-    json!({"id": it.id, "title": it.title, "year": it.year, "season": it.season,
+fn folder_id(conn: &Connection, it: &library::Item) -> Result<i64, Error> {
+    Ok(conn.query_row("SELECT id FROM folders WHERE path=?1", [&it.root], |r| r.get(0))?)
+}
+
+fn item_json(it: &library::Item, folder_id: i64) -> Value {
+    json!({"id": it.id, "folder_id":folder_id, "category":it.category, "tags":it.tags, "manual_override":it.manual_override,
+        "media_type":it.media_type, "title": it.title, "year": it.year, "season": it.season,
         "episode": it.episode, "episode_end": it.episode_end, "edition": it.edition,
         "tmdb_id": it.tmdb_id, "tmdb_media": it.tmdb_media,
         "poster": artwork_name(it.poster.as_deref(), "w342"), "backdrop": artwork_name(it.backdrop.as_deref(), "w780"),
@@ -302,15 +319,15 @@ fn list(conn: &Connection, user: Option<i64>, q: &Query, mode: &str) -> Result<V
         "recent" => ("1", "f.added_at DESC, f.id DESC"),
         _ => ("1", "COALESCE(f.tmdb_title,f.title), f.season, f.episode, f.id"),
     };
+    let columns = library::ITEM_COLUMNS;
     let mut stmt = conn.prepare(&format!(
-        "SELECT f.*, COALESCE(f.tmdb_title,f.title) AS display_title, COALESCE(f.tmdb_year,f.year) AS display_year,
+        "SELECT {columns}, folders.id AS folder_id,
          p.position, p.played, p.updated_at FROM library_files f JOIN folders ON folders.path=f.root
          LEFT JOIN progress p ON p.item_id=f.id AND p.user_id=?1
          WHERE ({filter}) AND (?3 IS NULL OR folders.id=?3) ORDER BY {order} LIMIT ?4 OFFSET ?5"
     ))?;
     let rows = stmt.query_map(params![user, q.q, q.library, q.limit, q.offset], |r| {
         let n = |name| r.get::<_, Option<i64>>(name);
-        let s = |name| r.get::<_, Option<String>>(name);
         let p = match n("position")? {
             Some(position) => Some(Progress { position, played: r.get("played")?, updated_at: r.get("updated_at")? }),
             None => None,
@@ -319,17 +336,7 @@ fn list(conn: &Connection, user: Option<i64>, q: &Query, mode: &str) -> Result<V
         if mode == "progress" {
             return Ok(json!({"item": id, "progress": p}));
         }
-        let item = json!({"id": id, "title": s("display_title")?, "year": n("display_year")?,
-            "season": n("season")?, "episode": n("episode")?, "episode_end": n("episode_end")?,
-            "edition": s("edition")?, "tmdb_id": n("tmdb_id")?, "tmdb_media": s("tmdb_media")?,
-            "poster": artwork_name(s("poster")?.as_deref(), "w342"),
-            "backdrop": artwork_name(s("backdrop")?.as_deref(), "w780"),
-            "still": artwork_name(s("still")?.as_deref(), "w780"), "logo": logo_name(s("logo")?.as_deref()),
-            "overview": s("overview")?, "episode_title": s("episode_title")?,
-            "episode_overview": s("episode_overview")?,
-            "added_at": n("added_at")?, "size": n("size")?, "oshash": s("oshash")?,
-            "container": s("container")?, "duration_ms": n("duration_ms")?, "video_codec": s("video_codec")?,
-            "width": n("width")?, "height": n("height")?, "hdr": s("hdr")?});
+        let item = item_json(&library::item_row(r)?, r.get("folder_id")?);
         Ok(json!({"item": item, "progress": p}))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)

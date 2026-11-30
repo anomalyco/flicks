@@ -35,7 +35,11 @@ mod scan;
 mod tests;
 mod watch;
 
-pub use catalog::{Item, Keyframe, Stream, StreamKind, item, keyframes, migrate, retain_roots, streams};
+pub use catalog::{
+    ITEM_COLUMNS, Item, Keyframe, Stream, StreamKind, item, item_row, keyframes, migrate, retain_roots, set_match,
+    streams,
+};
+pub use probe::Probed;
 pub use scan::{ScanReport, Scanner, resolve};
 pub use watch::Watcher;
 

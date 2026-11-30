@@ -14,6 +14,7 @@ name = "flicks"
 path = "src/main.rs"
 
 [dependencies]
+same-file = "1"
 flicks-client = { path = "../client" }
 flicks-container = { path = "../container", features = ["matroska"] }
 flicks-h264 = { path = "../h264" }
@@ -49,7 +50,12 @@ flicks-ac3 = { path = "../ac3" }
 flicks-audio = { path = "../audio" }
 flicks-platform = { path = "../platform" }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(windows)'.dependencies]
+tempfile = "3"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 flicks-platform = { path = "../platform" }
 socket2 = "0.6"
 

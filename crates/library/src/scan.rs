@@ -14,7 +14,7 @@ use crate::{Error, probe};
 
 /// Deeper than any real library; bounds the recursion.
 const MAX_DEPTH: usize = 64;
-const EXTENSIONS: &[&str] = &["mkv", "webm", "mp4", "m4v", "mov"];
+const EXTENSIONS: &[&str] = &["mkv", "webm", "mp4", "m4v", "mov", "ts", "avi"];
 
 /// What a scan did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -151,7 +151,7 @@ impl Scanner {
                 continue;
             };
             report.opened += 1;
-            match probe::probe(&file) {
+            match probe::probe(&file, &e.path) {
                 Ok(p) => {
                     let rel = e.path.strip_prefix(root).unwrap_or(&e.path);
                     let rel: Vec<&str> = rel.components().filter_map(|c| c.as_os_str().to_str()).collect();
@@ -164,12 +164,25 @@ impl Scanner {
             }
         }
         let listed: HashSet<&str> = entries.iter().filter(|e| !e.is_dir).filter_map(|e| e.path.to_str()).collect();
-        let gone: Vec<i64> =
-            known.iter().filter(|(path, _)| !listed.contains(path.as_str())).map(|(_, v)| v.0).collect();
-        let tx = conn.transaction()?;
-        catalog::delete_files(&tx, &gone)?;
-        report.removed += u32::try_from(gone.len()).unwrap_or(u32::MAX);
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Upload finish and admin deletion also publish to this catalog. A listing collected
+        // before their transaction must not remove a new file or resurrect one just deleted.
+        for (path, (id, _, _)) in known.iter().filter(|(p, _)| !listed.contains(p.as_str())) {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let deleted =
+                tx.execute("DELETE FROM library_files WHERE id=?1 AND path=?2", rusqlite::params![id, path])?;
+            if deleted != 0 {
+                tx.execute("DELETE FROM library_streams WHERE file_id=?1", [id])?;
+                report.removed += 1;
+            }
+        }
         for (path, mtime_ns, p, parsed) in &probed {
+            if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == p.size) {
+                complete = false;
+                continue;
+            }
             catalog::upsert(&tx, &NewFile { path, dir, root: &root_s, mtime_ns: *mtime_ns, probed: p, parsed }, now)?;
             if known.contains_key(*path) {
                 report.updated += 1;
@@ -287,12 +300,7 @@ fn list(dir: &Path) -> io::Result<Vec<Entry>> {
         if !video {
             continue;
         }
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .and_then(|d| i64::try_from(d.as_nanos()).ok())
-            .unwrap_or(0);
+        let mtime_ns = meta.modified().map(mtime_ns).unwrap_or(0);
         out.push(Entry { name, path, is_dir: false, size: meta.len(), mtime_ns });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -316,6 +324,10 @@ fn listing_hash(entries: &[Entry]) -> i64 {
     i64::from_ne_bytes(h.to_ne_bytes())
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn mtime_ns(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_nanos()).ok()).unwrap_or(0)
+}
+
+pub(crate) fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok()).unwrap_or(0)
 }

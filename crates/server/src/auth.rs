@@ -13,7 +13,7 @@ use crate::keys;
 /// How far a request's timestamp may be from the server's clock, in seconds.
 pub const MAX_SKEW: u64 = 60;
 
-/// The largest body a signed request may carry.
+/// The largest request body outside the chunked upload route.
 pub const MAX_BODY: usize = 64 * 1024;
 
 pub const SIGNATURE_LEN: usize = 64;

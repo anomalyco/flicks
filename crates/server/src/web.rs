@@ -12,22 +12,17 @@ use hyper::{Response, StatusCode};
 use crate::Error;
 use crate::server::{Reply, full, status};
 
-/// What the app may load: its own files, its wasm, blob/data images, same-origin requests, no framing.
-const POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; \
-    img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'";
+/// Local app code, and media, artwork and signed requests to paired Flicks servers.
+const POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' https: http:; \
+    img-src 'self' blob: data: https: http:; media-src 'self' blob: https: http:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'";
 
 /// The folder given to `--web`, resolved: not a protected location (the data folder holds the
 /// server's key and database), and holding the built app.
 pub fn check(dir: &Path, data_dir: &Path) -> Result<PathBuf, Error> {
     let dir =
         crate::folders::check(dir, data_dir).map_err(|e| Error::Io(std::io::Error::other(format!("--web: {e}"))))?;
-    for path in ["/", "/app_bg.wasm"] {
-        if find(&dir, path).is_none() {
-            return Err(Error::Io(std::io::Error::other(format!(
-                "--web: {} has no index.html and app_bg.wasm (build it with apps/web/build.sh)",
-                dir.display()
-            ))));
-        }
+    if find(&dir, "/").is_none() {
+        return Err(Error::Io(std::io::Error::other(format!("--web: {} has no index.html", dir.display()))));
     }
     Ok(dir)
 }
@@ -131,7 +126,6 @@ mod tests {
         let web = tempfile::tempdir().unwrap();
         assert!(check(web.path(), data.path()).is_err(), "an empty folder is refused");
         std::fs::write(web.path().join("index.html"), "").unwrap();
-        std::fs::write(web.path().join("app_bg.wasm"), "").unwrap();
         assert!(check(web.path(), data.path()).is_ok());
     }
 

@@ -1556,8 +1556,10 @@ version = "0.0.0"
 dependencies = [
  "flicks-container",
  "flicks-metadata",
+ "flicks-mpegts",
  "notify",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -1676,7 +1678,9 @@ dependencies = [
  "qrcode",
  "rcgen",
  "rusqlite",
+ "rustix 1.1.6",
  "rustls",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
@@ -1686,6 +1690,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

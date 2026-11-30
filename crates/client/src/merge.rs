@@ -318,6 +318,7 @@ mod tests {
             width: None,
             height: None,
             hdr: None,
+            ..Default::default()
         };
         Entry { item, progress: None }
     }
