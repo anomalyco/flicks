@@ -46,9 +46,8 @@ The coordinator session launches each card's agent as a subagent of itself (neve
    - **Never end your turn while builds or checks run.** Your run ends with your turn, and a background job can't wake it. Run long builds and `scripts/check.sh` in the foreground with no timeout.
 6. **Hand back:** `scripts/check.sh` passes, commits are made, then `board mv FLK-n review` with a final note: what changed, how it was verified, and any shared files touched. The coordinator reviews and merges into `main`.
    - **`Cargo.lock`:** commit your lock changes. Never hand-merge a lock conflict: the coordinator takes `main`'s lock and lets `cargo build` regenerate it.
-7. **Reviews.** After every two cards merge, the coordinator has Gemini 4 CARBON (`console-google/gemini-4-carbon-eap#high`) review what landed for bugs and for anything more complicated than it needs to be. Its fixes and cuts happen before the next cards start.
-8. **Ask Ryan only through the board** (`board ask ... --card FLK-n`), only for taste calls, approvals or visual checks. Make ordinary design decisions yourself and record them in the design doc.
-9. **After three failed attempts** at the same problem, stop, write the most likely wrong assumption on the card, and hand back.
+7. **Ask Ryan only through the board** (`board ask ... --card FLK-n`), only for taste calls, approvals or visual checks. Make ordinary design decisions yourself and record them in the design doc.
+8. **After three failed attempts** at the same problem, stop, write the most likely wrong assumption on the card, and hand back.
 
 ## README and screenshots
 
