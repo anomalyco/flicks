@@ -316,13 +316,28 @@ impl Markup {
     fn end_line(&mut self) {
         self.flush();
         let mut line = std::mem::take(&mut self.line);
-        if let Some(first) = line.first_mut() {
-            first.text = first.text.trim_start().to_string();
+        while let Some(first) = line.first_mut() {
+            let trimmed = first.text.trim_start();
+            if trimmed.is_empty() {
+                line.remove(0);
+            } else {
+                if trimmed.len() != first.text.len() {
+                    first.text = trimmed.to_string();
+                }
+                break;
+            }
         }
-        if let Some(last) = line.last_mut() {
-            last.text = last.text.trim_end().to_string();
+        while let Some(last) = line.last_mut() {
+            let trimmed = last.text.trim_end();
+            if trimmed.is_empty() {
+                line.pop();
+            } else {
+                if trimmed.len() != last.text.len() {
+                    last.text = trimmed.to_string();
+                }
+                break;
+            }
         }
-        line.retain(|s| !s.text.is_empty());
         if !line.is_empty() && self.lines.len() < MAX_LINES {
             self.lines.push(line);
         }

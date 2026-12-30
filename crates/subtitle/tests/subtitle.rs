@@ -162,6 +162,8 @@ fn markup_edge_cases() {
     assert_eq!(text("{\\an8").as_deref(), Some("{\\an8"));
     assert_eq!(text("<i>unclosed").as_deref(), Some("unclosed"));
     assert_eq!(text("ünï <b>çödé</b> 日本語").as_deref(), Some("ünï çödé 日本語"));
+    assert_eq!(text("<i>   </i>  <b>hello</b>  <u>   </u>").as_deref(), Some("hello"));
+    assert_eq!(text("<i>  </i>   <b>  </b>"), None);
 }
 
 // ---- fuzzing ----
